@@ -442,8 +442,6 @@ static bool phantun_flow_should_drop_quarantined_packet(struct pht_flow *flow,
                                                         const struct pht_l4_view *view) {
     bool drop;
 
-    if (!flow || !view || phantun_tcp_is_bare_syn(view))
-        return false;
     spin_lock_bh(&flow->lock);
     drop = phantun_flow_should_drop_quarantined_packet_locked(flow, view);
     spin_unlock_bh(&flow->lock);
@@ -494,15 +492,11 @@ static bool phantun_tcp_syn_is_aligned(const struct pht_l4_view *view) {
     return view && ntohl(view->tcp->seq) % 4095U == 0;
 }
 
-static bool phantun_flow_should_drop_protected_replacement_syn(struct pht_flow *flow,
-                                                               const struct pht_l4_view *view) {
-    unsigned long now;
+/* The caller has already checked that the packet is a bare aligned SYN. */
+static bool phantun_flow_should_drop_protected_replacement_syn(struct pht_flow *flow) {
+    unsigned long now = jiffies;
     bool drop = false;
 
-    if (!flow || !view || !phantun_tcp_is_bare_syn(view) || !phantun_tcp_syn_is_aligned(view))
-        return false;
-
-    now = jiffies;
     spin_lock_bh(&flow->lock);
     if (flow->state != PHT_FLOW_STATE_ESTABLISHED || flow->role != PHT_FLOW_ROLE_INITIATOR ||
         !flow->replacement_protect_active)
@@ -1600,8 +1594,10 @@ static void phantun_pre_routing_syn_sent(const struct phantun_pre_routing_ctx *c
         return;
     }
 
-    if (phantun_flow_should_drop_quarantined_packet(flow, &ctx->view) ||
-        phantun_tcp_is_established_ack(&ctx->view))
+    /* No quarantine check: one is armed only on the responder that
+     * phantun_pre_routing_accept_syn() creates, never on an initiator.
+     */
+    if (phantun_tcp_is_established_ack(&ctx->view))
         return;
 
     phantun_account_tcp_protocol_rejected();
@@ -1796,7 +1792,7 @@ static void phantun_pre_routing_established_syn(const struct phantun_pre_routing
         return;
     }
 
-    if (phantun_flow_should_drop_protected_replacement_syn(flow, view))
+    if (phantun_flow_should_drop_protected_replacement_syn(flow))
         return;
 
     /* Accept bare replacement SYN as a new generation. Preserve only the
@@ -1835,7 +1831,13 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
     snap.role = flow->role;
     snap.local_isn = flow->local_isn;
     snap.peer_syn_next = flow->peer_syn_next;
-    if (snap.state == PHT_FLOW_STATE_ESTABLISHED)
+    /* Absorb delayed packets of the generation this one replaced. A half-open
+     * flow tests only RST here, because its handler must first see whether any
+     * other packet completes the handshake. An RST on a DEAD flow is not
+     * quarantined but dropped without counting.
+     */
+    if (snap.state == PHT_FLOW_STATE_ESTABLISHED ||
+        (ctx->view.tcp->rst && pht_flow_state_is_half_open(snap.state)))
         quarantined = phantun_flow_should_drop_quarantined_packet_locked(flow, &ctx->view);
     spin_unlock_bh(&flow->lock);
     if (quarantined) {
@@ -1851,11 +1853,9 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
         return;
     }
 
-    /* RST ends a live generation unless it fits the quarantined previous one. */
+    /* Any RST that was not quarantined above ends a live generation. */
     if (ctx->view.tcp->rst) {
-        if (snap.state == PHT_FLOW_STATE_ESTABLISHED ||
-            !phantun_flow_should_drop_quarantined_packet(flow, &ctx->view))
-            pht_flow_retire(flow);
+        pht_flow_retire(flow);
         return;
     }
 
