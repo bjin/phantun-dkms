@@ -3,6 +3,7 @@
 import pytest
 
 from helpers import (
+    NS6_ADDR_A,
     NS_A,
     NS_ADDR_A,
     NS_ADDR_B,
@@ -43,6 +44,7 @@ LINKLOCAL6_ADDR_A = "fe80::a"
 LINKLOCAL6_ADDR_B = "fe80::b"
 SECONDARY_ADDR_A = "10.200.0.10"
 SECONDARY_ADDR_B = "10.200.0.20"
+PEER_ISN = 4095
 
 
 def assert_flow_recreated_after_local_topology_change(vm, change_steps, label, settle_cmd):
@@ -507,3 +509,43 @@ def test_local_addr_removal_invalidation_recreates_flow(phantun_module, vm):
             f"ip -o -4 addr show dev {VETH_A} | grep -q '{NS_ADDR_A}/24'",
         ],
     )
+
+
+@pytest.mark.usefixtures("ipv6_runtime")
+def test_ipv6_local_address_removal_invalidates_flow(raw_link, vm):
+    app, peer = raw_link(ipv6=True)
+    app.send("open")
+    peer.accept(PEER_ISN, final_payload="open")
+    run_in_netns(vm, NS_A, ["ip", "-6", "addr", "del", f"{NS6_ADDR_A}/64", "dev", VETH_A])
+    wait_for_flows_current(vm, 0, reason="removing the flow's IPv6 address")
+    run_in_netns(vm, NS_A, ["ip", "-6", "addr", "add", f"{NS6_ADDR_A}/64", "dev", VETH_A, "nodad"])
+    peer.expect_silence()
+    assert_module_stats(vm, rst_sent=0)
+
+
+def test_egress_device_removal_invalidates_flow(raw_link, vm):
+    app, peer = raw_link()
+    app.send("open")
+    peer.accept(PEER_ISN, final_payload="open")
+    run_in_netns(vm, NS_A, ["ip", "link", "del", VETH_A])
+    wait_for_flows_current(vm, 0, reason="removing the flow's egress device")
+    assert_module_stats(vm, rst_sent=0)
+
+
+def test_unrelated_address_changes_keep_flow(family_link, vm):
+    app, peer = family_link()
+    ipv6 = ":" in peer.module.addr
+    other = "fd00:200::77/64" if ipv6 else "10.200.0.77/24"
+    ip_addr = ["ip", *(["-6"] if ipv6 else []), "addr"]
+    run_in_netns(vm, NS_A, [*ip_addr, "add", other, "dev", VETH_A, *(["nodad"] if ipv6 else [])])
+    app.send("open")
+    peer.accept(PEER_ISN, final_payload="open")
+
+    run_in_netns(vm, NS_A, [*ip_addr, "del", other, "dev", VETH_A])
+    if ipv6:
+        # Deprecating an address does not remove it.
+        lifetimes = ["preferred_lft", "0", "valid_lft", "forever"]
+        run_in_netns(vm, NS_A, [*ip_addr, "change", f"{NS6_ADDR_A}/64", "dev", VETH_A, *lifetimes])
+    app.send("after")
+    peer.expect("ack", "after", seq=peer.ack)
+    assert_module_stats(vm, flows_created=1, flows_current=1)
