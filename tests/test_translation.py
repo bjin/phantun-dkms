@@ -1,7 +1,10 @@
 """Basic UDP <-> fake-TCP translation between namespaces."""
 
+import random
+
 import pytest
 
+from guest import wire
 from helpers import (
     NS6_ADDR_A,
     NS6_ADDR_B,
@@ -12,6 +15,7 @@ from helpers import (
     PORTS_A,
     PORTS_B,
     assert_completed,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_topology,
     load_managed_module,
@@ -327,3 +331,39 @@ def test_zero_length_udp_is_dropped_without_flow(phantun_module, vm):
             )
     finally:
         cleanup_netns_topology(vm)
+
+
+def test_sequence_numbers_count_payload_bytes_across_wrap(family_link):
+    app, peer = family_link()
+    # The largest aligned ISN is 256 bytes away from wrapping.
+    peer.open(0xFFFFFFFF - 255)
+    for size in (1, 200, 200, 1400):
+        peer.send_data("i" * size)
+        app.expect("i" * size)
+        peer.expect("ack", seq=peer.ack, ack=peer.seq)
+    for size in (1, 200, 1400):
+        app.send("o" * size)
+        peer.expect("ack", "o" * size, seq=peer.ack, ack=peer.seq)
+        peer.ack = (peer.ack + size) & wire.U32
+
+
+def test_gaps_reordering_and_duplicates_do_not_block_delivery(family_link, vm):
+    """DESIGN 2.3: ACK bookkeeping must not become an admission gate for UDP data."""
+    app, peer = family_link()
+    peer.open(4095)
+    rng = random.Random(1)
+    # Each datagram leaves a gap behind it that nothing ever fills.
+    datagrams = [(peer.seq + 100 * index, f"datagram-{index}") for index in range(200)]
+    arrivals = datagrams + rng.sample(datagrams, 50)
+    rng.shuffle(arrivals)
+    peer.transmit([peer.build("ack", payload, seq=seq) for seq, payload in arrivals])
+    app.expect(*(payload for _, payload in arrivals))
+    app.expect_nothing()
+
+    # The advertised ACK follows the highest sequence number seen and never goes back.
+    highest = peer.seq
+    for seq, payload in arrivals:
+        highest = max(highest, seq + len(payload))
+        peer.expect("ack", ack=highest)
+    peer.expect_silence()
+    assert_module_stats(vm, flows_created=1, flows_current=1, udp_packets_dropped=0, rst_sent=0)
