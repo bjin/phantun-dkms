@@ -299,7 +299,7 @@ def wait_for_stat_greater(vm, name, baseline, timeout=10):
 
 
 def load_managed_module(phantun_module, **kwargs):
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS, **kwargs)
+    phantun_module.load(**{"managed_netns": "all", "managed_local_ports": MANAGED_LOCAL_PORTS, **kwargs})
 
 
 def load_fast_liveness_module(phantun_module, **kwargs):

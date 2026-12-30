@@ -18,6 +18,8 @@ import nixos
 from endpoints import Endpoint, RawPeer, UdpSocket
 from guest_agent import GuestAgent, KernelLog
 from helpers import (
+    NS6_ADDR_A,
+    NS6_ADDR_B,
     NS_A,
     NS_ADDR_A,
     NS_ADDR_B,
@@ -516,13 +518,13 @@ def raw_link(phantun_module, vm):
     by default, so that the module only sends what the test provokes.
     """
 
-    def connect(**module_options):
+    def connect(ipv6=False, **module_options):
         load_managed_module(
             phantun_module, **{"handshake_timeout_ms": 30000, "keepalive_interval_sec": 600, **module_options}
         )
-        ensure_netns_topology(vm)
-        module = Endpoint(NS_A, VETH_A, NS_ADDR_A, PORTS_A[0])
-        remote = Endpoint(NS_B, VETH_B, NS_ADDR_B, RAW_PEER_PORT)
+        ensure_netns_topology(vm, with_ipv6=ipv6)
+        module = Endpoint(NS_A, VETH_A, NS6_ADDR_A if ipv6 else NS_ADDR_A, PORTS_A[0])
+        remote = Endpoint(NS_B, VETH_B, NS6_ADDR_B if ipv6 else NS_ADDR_B, RAW_PEER_PORT)
         return UdpSocket(vm, module, remote), RawPeer(vm, remote, module)
 
     return connect

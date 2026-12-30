@@ -6,6 +6,7 @@ has been handed to the kernel when the call returns, so tests need no readiness
 files or sleeps.
 """
 
+import socket
 import time
 import uuid
 from typing import NamedTuple
@@ -41,9 +42,11 @@ class UdpSocket:
         self.remote = remote
         self.id = self.agent.call("udp_open", ns=local.namespace, addr=local.addr, port=local.port, **options)
 
-    def send(self, *payloads):
+    def send(self, *payloads, to=None, gso=None):
+        """Send datagrams, or superframes that UDP GSO splits into gso bytes each."""
+        remote = to or self.remote
         texts = [as_bytes(payload).decode("latin-1") for payload in payloads]
-        self.agent.call("udp_send", id=self.id, addr=self.remote.addr, port=self.remote.port, payloads=texts)
+        self.agent.call("udp_send", id=self.id, addr=remote.addr, port=remote.port, payloads=texts, gso=gso)
 
     def expect(self, *payloads, timeout=10):
         """The next datagrams must be exactly these, in this order, from the remote endpoint."""
@@ -73,8 +76,8 @@ class RawPeer:
     same segments behind the tap, so that the peer's own kernel never answers them
     with a RST. The peer port must not be managed by the module.
 
-    Matching is strict: the next segment on the tuple must be the expected one, and
-    a failure prints the whole exchange. Load the module with timers that are long
+    Matching is strict: the next segment on the tuple must be the expected one, no
+    raw UDP may leak onto it, and a failure prints the whole exchange. Load the module with timers that are long
     compared to the test, or expect their retransmissions and keepalives.
     """
 
@@ -87,6 +90,7 @@ class RawPeer:
         self.seq = 0
         self.ack = 0
         self.queue = []
+        self.raw_udp = []
         self.transcript = []
         self.last_echo = 0
         self.pings = 0
@@ -151,26 +155,39 @@ class RawPeer:
                 continue
             segment = wire.parse_tcp(packet, stamp)
             if segment is None:
+                self._receive_udp(wire.parse_ip(packet))
                 continue
             tuple_ = (segment.src, segment.sport, segment.dst, segment.dport)
             if tuple_ == (self.module.addr, self.module.port, self.local.addr, self.local.port):
                 self.transcript.append(f"  module -> peer  {segment}")
                 self.queue.append(segment)
 
+    def _receive_udp(self, packet):
+        ports = self.module.port.to_bytes(2, "big") + self.local.port.to_bytes(2, "big")
+        if (
+            packet is not None
+            and (packet.src, packet.dst, packet.protocol) == (self.module.addr, self.local.addr, socket.IPPROTO_UDP)
+            and packet.body[:4] == ports
+        ):
+            self.transcript.append(f"  module -> peer  raw UDP {show([packet.body[8:]])[0]!r}")
+            self.raw_udp.append(packet.body[8:])
+
     def _fail(self, message):
         pytest.fail(message + "\nExchange so far:\n" + "\n".join(self.transcript))
 
     def expect(self, flags, payload=b"", *, seq=None, ack=None, timeout=10):
-        """The next segment must match; payload=None accepts any. Returns the segment."""
+        """The next segment must match and is returned. None as flags or payload accepts any."""
         deadline = time.monotonic() + timeout
         while not self.queue:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                self._fail(f"expected {flags}, but the module sent nothing for {timeout}s")
+                self._fail(f"expected {flags or 'a segment'}, but the module sent nothing for {timeout}s")
             self._receive(remaining)
+        if self.raw_udp:
+            self._fail("a datagram left the module's namespace as raw UDP")
         segment = self.queue.pop(0)
 
-        wanted = {"flags": wire.format_flags(wire.parse_flags(flags)), "seq": seq, "ack": ack}
+        wanted = {"flags": flags and wire.format_flags(wire.parse_flags(flags)), "seq": seq, "ack": ack}
         actual = {"flags": wire.format_flags(segment.flags), "seq": segment.seq, "ack": segment.ack}
         wrong = [
             f"{name} {value}, not {actual[name]}"
@@ -207,8 +224,17 @@ class RawPeer:
     def expect_silence(self):
         """The module sent nothing beyond what expect() already consumed."""
         self.barrier()
+        if self.raw_udp:
+            self._fail("a datagram left the module's namespace as raw UDP")
         if self.queue:
             self._fail(f"expected no reply, got {', '.join(map(str, self.queue))}")
+
+    def expect_raw_udp(self, payload):
+        """The module left this datagram alone, and sent no segment."""
+        self.barrier()
+        if self.raw_udp != [as_bytes(payload)] or self.queue:
+            self._fail(f"expected only the raw UDP datagram {payload!r}")
+        self.raw_udp.clear()
 
     def drop_pure_acks(self):
         """Discard pure ACKs sent so far. The module may skip the ACK for a payload

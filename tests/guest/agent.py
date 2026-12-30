@@ -29,6 +29,8 @@ SIOCGIFHWADDR = 0x8927
 # Not exposed by Python's socket module on every supported version.
 SO_RCVBUFFORCE = 33
 SO_TIMESTAMPNS = 35
+SOL_UDP = 17
+UDP_SEGMENT = 103
 COMPARISONS = {"==": operator.eq, "!=": operator.ne, ">=": operator.ge, "<=": operator.le}
 
 
@@ -105,9 +107,10 @@ class Agent:
         sock.bind((addr, port))
         return self.add(sock)
 
-    def op_udp_send(self, id, addr, port, payloads):
+    def op_udp_send(self, id, addr, port, payloads, gso=None):
+        control = [(SOL_UDP, UDP_SEGMENT, struct.pack("@H", gso))] if gso else []
         for payload in payloads:
-            self.files[id].sendto(payload.encode("latin-1"), (addr, port))
+            self.files[id].sendmsg([payload.encode("latin-1")], control, 0, (addr, port))
 
     def op_udp_recv(self, id, count, timeout):
         """Return up to count datagrams; fewer only when the timeout expired."""
