@@ -169,6 +169,7 @@ static int phantun_parse_reserved_local_ports_param(const char *raw_str, u16 *po
     char *cursor;
     char *token;
     unsigned int index = 0;
+    int ret = -EINVAL;
 
     *count = 0;
     *all_requested = false;
@@ -188,37 +189,35 @@ static int phantun_parse_reserved_local_ports_param(const char *raw_str, u16 *po
     cursor = copy;
     while ((token = strsep(&cursor, ",")) != NULL) {
         unsigned int port;
-        int ret;
 
         token = strim(token);
         if (!*token) {
             pht_pr_err("reserved_local_ports[%u] must be a decimal port between 1 and 65535\n",
                        index);
-            kfree(copy);
-            return -EINVAL;
+            goto out;
         }
 
         if (index >= PHANTUN_MAX_MANAGED_PORTS) {
             pht_pr_err("reserved_local_ports supports at most %u comma-separated entries\n",
                        PHANTUN_MAX_MANAGED_PORTS);
-            kfree(copy);
-            return -EINVAL;
+            goto out;
         }
 
-        ret = kstrtouint(token, 10, &port);
-        if (ret || !port || port > U16_MAX) {
+        if (kstrtouint(token, 10, &port) || !port || port > U16_MAX) {
             pht_pr_err("reserved_local_ports[%u] must be a decimal port between 1 and 65535\n",
                        index);
-            kfree(copy);
-            return -EINVAL;
+            goto out;
         }
 
         ports[index++] = (u16)port;
     }
 
     *count = index;
+    ret = 0;
+
+out:
     kfree(copy);
-    return 0;
+    return ret;
 }
 
 static int phantun_snapshot_reserved_local_ports(struct phantun_config *cfg) {
@@ -335,6 +334,14 @@ static unsigned int phantun_enabled_fake_tcp_payload_limit(unsigned int enabled_
     return 0;
 }
 
+static int phantun_require_nonzero(const char *name, unsigned int value) {
+    if (!value) {
+        pht_pr_err("%s must be greater than zero\n", name);
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static int phantun_validate_second_param(const char *name, unsigned int value) {
     if (value > UINT_MAX / 1000U) {
         pht_pr_err("%s is too large; maximum is %u seconds\n", name, UINT_MAX / 1000U);
@@ -355,7 +362,7 @@ static int phantun_validate_keepalive_jiffies(void) {
     return 0;
 }
 
-static int phantun_parse_config(struct phantun_config *cfg) {
+static int phantun_parse_selectors(struct phantun_config *cfg) {
     unsigned int i;
     int ret;
 
@@ -402,37 +409,35 @@ static int phantun_parse_config(struct phantun_config *cfg) {
         }
     }
     cfg->managed_remote_peers_count = managed_remote_peers_count;
+    return 0;
+}
 
-    if (!handshake_timeout_ms) {
-        pht_pr_err("handshake_timeout_ms must be greater than zero\n");
-        return -EINVAL;
-    }
+static int phantun_validate_timers_and_limits(void) {
+    int ret;
 
-    if (!handshake_retries) {
-        pht_pr_err("handshake_retries must be greater than zero\n");
-        return -EINVAL;
-    }
-
-    if (!keepalive_interval_sec) {
-        pht_pr_err("keepalive_interval_sec must be greater than zero\n");
-        return -EINVAL;
-    }
-    ret = phantun_validate_second_param("keepalive_interval_sec", keepalive_interval_sec);
+    ret = phantun_require_nonzero("handshake_timeout_ms", handshake_timeout_ms);
+    if (ret)
+        return ret;
+    ret = phantun_require_nonzero("handshake_retries", handshake_retries);
     if (ret)
         return ret;
 
-    if (!keepalive_misses) {
-        pht_pr_err("keepalive_misses must be greater than zero\n");
-        return -EINVAL;
-    }
+    ret = phantun_require_nonzero("keepalive_interval_sec", keepalive_interval_sec);
+    if (ret)
+        return ret;
+    ret = phantun_validate_second_param("keepalive_interval_sec", keepalive_interval_sec);
+    if (ret)
+        return ret;
+    ret = phantun_require_nonzero("keepalive_misses", keepalive_misses);
+    if (ret)
+        return ret;
     ret = phantun_validate_keepalive_jiffies();
     if (ret)
         return ret;
 
-    if (!hard_idle_timeout_sec) {
-        pht_pr_err("hard_idle_timeout_sec must be greater than zero\n");
-        return -EINVAL;
-    }
+    ret = phantun_require_nonzero("hard_idle_timeout_sec", hard_idle_timeout_sec);
+    if (ret)
+        return ret;
     ret = phantun_validate_second_param("hard_idle_timeout_sec", hard_idle_timeout_sec);
     if (ret)
         return ret;
@@ -441,17 +446,10 @@ static int phantun_parse_config(struct phantun_config *cfg) {
         pht_pr_err("reopen_guard_bytes must be smaller than 1073741824\n");
         return -EINVAL;
     }
-
-    if (!half_open_limit) {
-        pht_pr_err("half_open_limit must be greater than zero\n");
-        return -EINVAL;
-    }
-
-    if (!replacement_quarantine_ms) {
-        pht_pr_err("replacement_quarantine_ms must be greater than zero\n");
-        return -EINVAL;
-    }
-    return 0;
+    ret = phantun_require_nonzero("half_open_limit", half_open_limit);
+    if (ret)
+        return ret;
+    return phantun_require_nonzero("replacement_quarantine_ms", replacement_quarantine_ms);
 }
 
 #if PHANTUN_HAVE_BASE64_DECODE
@@ -598,7 +596,10 @@ static int phantun_build_config(void) {
      * them after this function succeeds. Keep decoded payload ownership here.
      */
     memset(&phantun_cfg, 0, sizeof(phantun_cfg));
-    ret = phantun_parse_config(&phantun_cfg);
+    ret = phantun_parse_selectors(&phantun_cfg);
+    if (ret)
+        return ret;
+    ret = phantun_validate_timers_and_limits();
     if (ret)
         return ret;
 
