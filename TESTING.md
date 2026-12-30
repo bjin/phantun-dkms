@@ -88,7 +88,7 @@ Logs are automatically saved to `$TMPDIR/phantun-test-logs/YYYYMMDD_HHMMSS/` (`/
 ## Framework Structure
 
 - `tests/conftest.py`: Core framework. Provides:
-  - `vm`: manages the virtme-ng / QEMU lifecycle (4G guest RAM)
+  - `vm`: manages the virtme-ng / QEMU lifecycle (4G guest RAM, no `microvm`: its interrupt handling can hang the SSH connection). `vm.run()` raises `subprocess.TimeoutExpired` after 300s unless given another `timeout=`
   - `phantun_module`: installs via DKMS once per session and reloads module parameters through `/etc/modprobe.d/phantun.conf`
   - `dmesg`: waits for new kernel log lines
   - `ipv6_runtime`: skips the test unless this module build loads with `ip_families=ipv6`; request it with `@pytest.mark.usefixtures("ipv6_runtime")`

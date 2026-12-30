@@ -62,14 +62,14 @@ class VM:
         self.kernel_ver = None
         self.guest_env = nixos.guest_env()
 
-    def run(self, cmd, check=True, **kwargs):
+    def run(self, cmd, check=True, timeout=300, **kwargs):
         if isinstance(cmd, list):
             cmd_str = " ".join(shlex.quote(c) for c in cmd)
         else:
             cmd_str = cmd
 
         ssh_cmd = self.base_ssh_cmd + [f"{self.guest_env}bash -c {shlex.quote(cmd_str)}"]
-        res = subprocess.run(ssh_cmd, capture_output=True, text=True, **kwargs)
+        res = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout, **kwargs)
         if check and res.returncode != 0:
             print(f"SSH command failed: {ssh_cmd}")
             print(f"stdout: {res.stdout}")
@@ -84,10 +84,13 @@ class VM:
             "--ssh",
             "--user",
             "root",
+            # On vng's default microvm machine, a virtio-mmio interrupt can stay
+            # pending in QEMU's userspace IOAPIC (seen with 11.1.3). SSH runs
+            # over vsock, so it then hangs until another device interrupts.
+            "--disable-microvm",
             # vng defaults to 1G and one vCPU per host CPU. With >= 6 vCPUs the
             # DKMS build compiles all six units at once (~200 MiB per cc1), so
-            # 1G OOM-kills it. Avoid exactly 2G: QEMU 11.1 microvm guests hang
-            # at boot with exactly 2 GiB of RAM.
+            # 1G OOM-kills it.
             "--memory",
             "4G",
             "--exec",
