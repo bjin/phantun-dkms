@@ -81,8 +81,6 @@ enum pht_control_kind {
 
 struct pht_flow_handshake_complete_args {
     enum pht_flow_state expected_state;
-    u32 local_seq_start;
-    u32 ack;
     u32 peer_syn_next;
     u32 remote_payload_seq;
     size_t remote_payload_len;
@@ -106,6 +104,16 @@ struct pht_flow_tx_dst_cache {
     struct pht_tx_route_key key;
     u32 cookie;
     int ifindex;
+};
+
+/* Sequence windows of an ESTABLISHED generation displaced by a replacement
+ * bare SYN; the new generation quarantines them.
+ */
+struct pht_prev_generation {
+    u32 local_seq_start;
+    u32 local_seq_end;
+    u32 remote_seq_start;
+    u32 remote_seq_end;
 };
 
 struct pht_flow {
@@ -164,14 +172,10 @@ struct pht_flow {
      * Low-rate control packets always use fresh uncached route lookup.
      */
     struct pht_flow_tx_dst_cache tx_dst_cache;
-    /* Sequence window of the immediately previous generation on this tuple.
-     * Used only to absorb delayed packets after ESTABLISHED accepts a
-     * replacement bare SYN.
+    /* Valid only while quarantine_prev_active. Used only to absorb delayed
+     * packets after ESTABLISHED accepts a replacement bare SYN.
      */
-    u32 quarantine_prev_local_seq_start;
-    u32 quarantine_prev_local_seq_end;
-    u32 quarantine_prev_remote_seq_start;
-    u32 quarantine_prev_remote_seq_end;
+    struct pht_prev_generation quarantine_prev;
     /* Bounded one-skb queue used only while a flow is half-open. */
     struct sk_buff *queued_skb;
     /* Valid only while queued_skb != NULL. Publish the skb and its metadata

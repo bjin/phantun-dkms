@@ -370,17 +370,13 @@ static void phantun_flow_refresh_remote_seq_window_locked(struct pht_flow *flow)
  * space are dropped instead of provoking fresh RSTs after a replacement SYN
  * wins.
  */
-static void phantun_flow_arm_prev_generation_quarantine(struct pht_flow *flow, u32 prev_local_start,
-                                                        u32 prev_local_end, u32 prev_remote_start,
-                                                        u32 prev_remote_end) {
+static void phantun_flow_arm_prev_generation_quarantine(struct pht_flow *flow,
+                                                        const struct pht_prev_generation *prev) {
     if (!flow)
         return;
 
     spin_lock_bh(&flow->lock);
-    flow->quarantine_prev_local_seq_start = prev_local_start;
-    flow->quarantine_prev_local_seq_end = prev_local_end;
-    flow->quarantine_prev_remote_seq_start = prev_remote_start;
-    flow->quarantine_prev_remote_seq_end = prev_remote_end;
+    flow->quarantine_prev = *prev;
     flow->quarantine_until_jiffies =
         jiffies + msecs_to_jiffies(phantun_cfg.replacement_quarantine_ms);
     flow->quarantine_prev_active = true;
@@ -389,14 +385,14 @@ static void phantun_flow_arm_prev_generation_quarantine(struct pht_flow *flow, u
 
 static bool phantun_flow_matches_quarantine_locked(const struct pht_flow *flow,
                                                    const struct pht_l4_view *view) {
+    const struct pht_prev_generation *prev = &flow->quarantine_prev;
     u32 seq;
     u32 ack;
     bool seq_matches;
 
     seq = ntohl(view->tcp->seq);
     ack = ntohl(view->tcp->ack_seq);
-    seq_matches = phantun_seq_between(seq, flow->quarantine_prev_remote_seq_start,
-                                      flow->quarantine_prev_remote_seq_end);
+    seq_matches = phantun_seq_between(seq, prev->remote_seq_start, prev->remote_seq_end);
     if (!seq_matches)
         return false;
 
@@ -405,8 +401,7 @@ static bool phantun_flow_matches_quarantine_locked(const struct pht_flow *flow,
     if (!view->tcp->ack)
         return false;
 
-    return phantun_seq_between(ack, flow->quarantine_prev_local_seq_start,
-                               flow->quarantine_prev_local_seq_end);
+    return phantun_seq_between(ack, prev->local_seq_start, prev->local_seq_end);
 }
 
 static bool phantun_flow_matches_current_generation_locked(const struct pht_flow *flow,
@@ -1329,16 +1324,6 @@ struct phantun_pre_routing_snapshot {
     u32 peer_syn_next;
 };
 
-/* Sequence windows of an ESTABLISHED generation displaced by a replacement
- * bare SYN; the new generation quarantines them.
- */
-struct phantun_prev_generation {
-    u32 local_seq_start;
-    u32 local_seq_end;
-    u32 remote_seq_start;
-    u32 remote_seq_end;
-};
-
 static void phantun_pre_routing_send_rstack(const struct phantun_pre_routing_ctx *ctx,
                                             const char *what) {
     int ret = phantun_send_rstack(ctx->net, &ctx->ep, &ctx->view, &ctx->tx_meta);
@@ -1431,7 +1416,7 @@ phantun_pre_routing_new_responder(const struct phantun_pre_routing_ctx *ctx) {
  */
 static void phantun_pre_routing_accept_syn(const struct phantun_pre_routing_ctx *ctx,
                                            struct pht_flow *dead_flow,
-                                           const struct phantun_prev_generation *prev) {
+                                           const struct pht_prev_generation *prev) {
     struct pht_flow *new_flow;
     int ret;
 
@@ -1441,9 +1426,7 @@ static void phantun_pre_routing_accept_syn(const struct phantun_pre_routing_ctx 
         return;
     }
     if (prev)
-        phantun_flow_arm_prev_generation_quarantine(new_flow, prev->local_seq_start,
-                                                    prev->local_seq_end, prev->remote_seq_start,
-                                                    prev->remote_seq_end);
+        phantun_flow_arm_prev_generation_quarantine(new_flow, prev);
 
     if (dead_flow)
         ret = pht_flow_replace_dead(ctx->flows, dead_flow, new_flow);
@@ -1554,16 +1537,11 @@ static void phantun_pre_routing_collision(const struct phantun_pre_routing_ctx *
  * and release the queued first datagram. A bare final ACK is sent only when
  * neither the request nor flushed queued payload carries it.
  */
-static void
-phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx,
-                                       struct pht_flow *flow,
-                                       const struct phantun_pre_routing_snapshot *snap) {
-    const u32 ack = ntohl(ctx->view.tcp->seq) + 1;
+static void phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx,
+                                                   struct pht_flow *flow) {
     struct pht_flow_handshake_complete_args complete_args = {
         .expected_state = PHT_FLOW_STATE_SYN_SENT,
-        .local_seq_start = snap->local_isn + 1,
-        .ack = ack,
-        .peer_syn_next = ack,
+        .peer_syn_next = ntohl(ctx->view.tcp->seq) + 1,
         .remote_payload_seq = ntohl(ctx->view.tcp->seq),
         .remote_payload_len = ctx->view.payload_len,
         .local_control_len = phantun_request_enabled() ? phantun_cfg.handshake_request_len : 0,
@@ -1618,7 +1596,7 @@ static void phantun_pre_routing_syn_sent(const struct phantun_pre_routing_ctx *c
     }
 
     if (phantun_tcp_is_clean_synack(&ctx->view, snap->local_isn + 1)) {
-        phantun_pre_routing_complete_initiator(ctx, flow, snap);
+        phantun_pre_routing_complete_initiator(ctx, flow);
         return;
     }
 
@@ -1681,8 +1659,6 @@ phantun_pre_routing_complete_responder(const struct phantun_pre_routing_ctx *ctx
                                        const struct phantun_pre_routing_snapshot *snap) {
     struct pht_flow_handshake_complete_args complete_args = {
         .expected_state = PHT_FLOW_STATE_SYN_RCVD,
-        .local_seq_start = snap->local_isn + 1,
-        .ack = snap->peer_syn_next,
         .peer_syn_next = snap->peer_syn_next,
         .remote_payload_seq = ntohl(ctx->view.tcp->seq),
         .remote_payload_len = ctx->view.payload_len,
@@ -1790,7 +1766,7 @@ static void phantun_pre_routing_established_syn(const struct phantun_pre_routing
                                                 struct pht_flow *flow,
                                                 const struct phantun_pre_routing_snapshot *snap) {
     const struct pht_l4_view *view = &ctx->view;
-    struct phantun_prev_generation prev;
+    struct pht_prev_generation prev;
     int ret;
 
     if (snap->role == PHT_FLOW_ROLE_INITIATOR &&

@@ -1367,12 +1367,12 @@ pht_flow_complete_handshake(struct pht_flow *flow,
                                                    : PHT_FLOW_COMPLETE_STALE;
     }
 
-    flow->seq = args->local_seq_start + args->local_control_len;
-    flow->ack = args->ack;
+    flow->seq = flow->local_isn + 1 + args->local_control_len;
+    flow->ack = args->peer_syn_next;
     flow->peer_syn_next = args->peer_syn_next;
     flow->local_seq_window_start = flow->local_isn;
     flow->remote_seq_window_start = args->peer_syn_next;
-    flow->one_shot_shaping_rx_seq = args->ack;
+    flow->one_shot_shaping_rx_seq = args->peer_syn_next;
     flow->one_shot_shaping_rx_pending = args->reserve_one_shot_shaping_rx;
     flow->opening_rx_payload_claimed = args->remote_payload_len > 0;
     if (flow->opening_rx_payload_claimed) {
