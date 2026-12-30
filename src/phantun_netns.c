@@ -38,10 +38,9 @@ struct phantun_net {
     bool hooks_v6_registered;
     bool defrag_v6_enabled;
 #endif
-    struct socket *reserved_local_socks_v4[PHANTUN_MAX_MANAGED_PORTS];
-#if IS_ENABLED(CONFIG_IPV6)
-    struct socket *reserved_local_socks_v6[PHANTUN_MAX_MANAGED_PORTS];
-#endif
+    /* Up to one bound socket per reserved port and address family. */
+    struct socket *reserved_local_socks[2 * PHANTUN_MAX_MANAGED_PORTS];
+    unsigned int reserved_local_socks_count;
 };
 
 static unsigned int phantun_netns_id(const struct net *net) { return net ? net->ns.inum : 0; }
@@ -111,167 +110,121 @@ static int phantun_netdev_event(struct notifier_block *nb, unsigned long event, 
     return NOTIFY_DONE;
 }
 
+static void phantun_local_addr_removed(const struct net_device *dev, const struct pht_addr *addr) {
+    struct pht_flow_table *flows = phantun_net_flows(dev_net(dev));
+    unsigned int invalidated;
+
+    if (!flows)
+        return;
+
+    invalidated = pht_flow_invalidate_local_addr(flows, addr);
+    if (!invalidated)
+        return;
+
+    if (addr->family == AF_INET)
+        pht_pr_info("invalidated %u flow(s) after removing local IPv4 %pI4 on %s\n", invalidated,
+                    &addr->v4, dev->name);
+    else
+        pht_pr_info("invalidated %u flow(s) after removing local IPv6 %pI6c on %s\n", invalidated,
+                    &addr->v6, dev->name);
+}
+
 static int phantun_inetaddr_event(struct notifier_block *nb, unsigned long event, void *ptr) {
     struct in_ifaddr *ifa = ptr;
-    struct net_device *dev;
-    struct pht_flow_table *flows;
-    unsigned int invalidated;
+    struct pht_addr addr = {.family = AF_INET};
 
     if (event != NETDEV_DOWN || !ifa || !ifa->ifa_dev || !ifa->ifa_dev->dev)
         return NOTIFY_DONE;
 
-    dev = ifa->ifa_dev->dev;
-    flows = phantun_net_flows(dev_net(dev));
-    if (!flows)
-        return NOTIFY_DONE;
-
-    {
-        struct pht_addr addr = {
-            .family = AF_INET,
-            .v4 = ifa->ifa_local,
-        };
-
-        invalidated = pht_flow_invalidate_local_addr(flows, &addr);
-    }
-    if (invalidated)
-        pht_pr_info("invalidated %u flow(s) after removing local IPv4 %pI4 on %s\n", invalidated,
-                    &ifa->ifa_local, dev->name);
-
+    addr.v4 = ifa->ifa_local;
+    phantun_local_addr_removed(ifa->ifa_dev->dev, &addr);
     return NOTIFY_DONE;
 }
 
 #if IS_ENABLED(CONFIG_IPV6)
 static int phantun_inet6addr_event(struct notifier_block *nb, unsigned long event, void *ptr) {
     struct inet6_ifaddr *ifa = ptr;
-    struct net_device *dev;
-    struct pht_flow_table *flows;
-    struct pht_addr addr;
-    unsigned int invalidated;
+    struct pht_addr addr = {.family = AF_INET6};
 
     if (event != NETDEV_DOWN || !ifa || !ifa->idev || !ifa->idev->dev)
         return NOTIFY_DONE;
 
-    dev = ifa->idev->dev;
-    flows = phantun_net_flows(dev_net(dev));
-    if (!flows)
-        return NOTIFY_DONE;
-
-    memset(&addr, 0, sizeof(addr));
-    addr.family = AF_INET6;
     addr.v6 = ifa->addr;
-    invalidated = pht_flow_invalidate_local_addr(flows, &addr);
-    if (invalidated)
-        pht_pr_info("invalidated %u flow(s) after removing local IPv6 %pI6c on %s\n", invalidated,
-                    &ifa->addr, dev->name);
-
+    phantun_local_addr_removed(ifa->idev->dev, &addr);
     return NOTIFY_DONE;
 }
 #endif
 
-static void phantun_release_reserved_local_tcp_socket(struct socket **sockp) {
-    if (!sockp || !*sockp)
-        return;
-
-    sock_release(*sockp);
-    *sockp = NULL;
-}
-
 static void phantun_release_reserved_local_tcp_ports(struct phantun_net *pnet) {
-    unsigned int i;
-
-    if (!pnet)
-        return;
-
-    for (i = 0; i < ARRAY_SIZE(pnet->reserved_local_socks_v4); i++)
-        phantun_release_reserved_local_tcp_socket(&pnet->reserved_local_socks_v4[i]);
-#if IS_ENABLED(CONFIG_IPV6)
-    for (i = 0; i < ARRAY_SIZE(pnet->reserved_local_socks_v6); i++)
-        phantun_release_reserved_local_tcp_socket(&pnet->reserved_local_socks_v6[i]);
-#endif
+    while (pnet->reserved_local_socks_count)
+        sock_release(pnet->reserved_local_socks[--pnet->reserved_local_socks_count]);
 }
 
-static void phantun_reserve_local_tcp_port_v4(struct phantun_net *pnet, struct net *net,
-                                              unsigned int slot, u16 port) {
-    struct sockaddr_in addr = {
-        .sin_family = AF_INET,
-        .sin_addr.s_addr = htonl(INADDR_ANY),
-        .sin_port = htons(port),
-    };
+/* Best effort: a port that cannot be bound stays unreserved. */
+static void phantun_reserve_local_tcp_port(struct phantun_net *pnet, struct net *net, int family,
+                                           u16 port) {
+    const char *label = family == AF_INET6 ? "IPv6 " : "";
+
+    union {
+        struct sockaddr sa;
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } addr;
     struct socket *sock = NULL;
+    int addr_len;
     int ret;
 
-    ret = sock_create_kern(net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock);
+    ret = sock_create_kern(net, family, SOCK_STREAM, IPPROTO_TCP, &sock);
     if (ret) {
-        pht_pr_warn("failed to create reservation socket for local TCP port %u in netns %u: %d\n",
-                    port, phantun_netns_id(net), ret);
+        pht_pr_warn("failed to create %sreservation socket for local TCP port %u in netns %u: %d\n",
+                    label, port, phantun_netns_id(net), ret);
         return;
     }
 
-    ret = KERNEL_BIND_COMPAT(sock, (struct sockaddr *)&addr, sizeof(addr));
-    if (ret) {
-        if (ret == -EADDRINUSE) {
-            pht_pr_info(
-                "local TCP port %u is already occupied in netns %u, leaving it unreserved\n", port,
-                phantun_netns_id(net));
-        } else {
-            pht_pr_warn("failed to reserve local TCP port %u in netns %u: %d\n", port,
-                        phantun_netns_id(net), ret);
-        }
-        sock_release(sock);
-        return;
+    if (family == AF_INET6) {
+        addr.v6 = (struct sockaddr_in6){
+            .sin6_family = AF_INET6,
+            .sin6_addr = IN6ADDR_ANY_INIT,
+            .sin6_port = htons(port),
+        };
+        addr_len = sizeof(addr.v6);
+        /* Leave the IPv4 port to its own socket, or free if IPv4 is off. */
+        sock->sk->sk_ipv6only = true;
+    } else {
+        addr.v4 = (struct sockaddr_in){
+            .sin_family = AF_INET,
+            .sin_addr.s_addr = htonl(INADDR_ANY),
+            .sin_port = htons(port),
+        };
+        addr_len = sizeof(addr.v4);
     }
 
-    pnet->reserved_local_socks_v4[slot] = sock;
-}
-
-#if IS_ENABLED(CONFIG_IPV6)
-static void phantun_reserve_local_tcp_port_v6(struct phantun_net *pnet, struct net *net,
-                                              unsigned int slot, u16 port) {
-    struct sockaddr_in6 addr = {
-        .sin6_family = AF_INET6,
-        .sin6_addr = IN6ADDR_ANY_INIT,
-        .sin6_port = htons(port),
-    };
-    struct socket *sock = NULL;
-    int ret;
-
-    ret = sock_create_kern(net, AF_INET6, SOCK_STREAM, IPPROTO_TCP, &sock);
-    if (ret) {
-        pht_pr_warn(
-            "failed to create IPv6 reservation socket for local TCP port %u in netns %u: %d\n",
-            port, phantun_netns_id(net), ret);
-        return;
-    }
-
-    sock->sk->sk_ipv6only = true;
-
-    ret = KERNEL_BIND_COMPAT(sock, (struct sockaddr *)&addr, sizeof(addr));
+    ret = KERNEL_BIND_COMPAT(sock, &addr.sa, addr_len);
     if (ret) {
         if (ret == -EADDRINUSE)
             pht_pr_info(
-                "local IPv6 TCP port %u is already occupied in netns %u, leaving it unreserved\n",
-                port, phantun_netns_id(net));
+                "local %sTCP port %u is already occupied in netns %u, leaving it unreserved\n",
+                label, port, phantun_netns_id(net));
         else
-            pht_pr_warn("failed to reserve local IPv6 TCP port %u in netns %u: %d\n", port,
+            pht_pr_warn("failed to reserve local %sTCP port %u in netns %u: %d\n", label, port,
                         phantun_netns_id(net), ret);
         sock_release(sock);
         return;
     }
 
-    pnet->reserved_local_socks_v6[slot] = sock;
+    pnet->reserved_local_socks[pnet->reserved_local_socks_count++] = sock;
 }
-#endif
 
 static void phantun_reserve_configured_local_tcp_ports(struct phantun_net *pnet, struct net *net) {
     unsigned int i;
 
     for (i = 0; i < phantun_cfg.reserved_local_ports_count; i++) {
+        u16 port = phantun_cfg.reserved_local_ports[i];
+
         if (phantun_cfg.enabled_families & PHT_FAMILY_IPV4)
-            phantun_reserve_local_tcp_port_v4(pnet, net, i, phantun_cfg.reserved_local_ports[i]);
-#if IS_ENABLED(CONFIG_IPV6)
+            phantun_reserve_local_tcp_port(pnet, net, AF_INET, port);
         if (phantun_cfg.enabled_families & PHT_FAMILY_IPV6)
-            phantun_reserve_local_tcp_port_v6(pnet, net, i, phantun_cfg.reserved_local_ports[i]);
-#endif
+            phantun_reserve_local_tcp_port(pnet, net, AF_INET6, port);
     }
 }
 
