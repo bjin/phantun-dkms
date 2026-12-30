@@ -145,7 +145,7 @@ def test_unsupported_final_ack_flags_are_rejected_with_rstack(family_link, vm, f
     assert_module_stats(vm, flows_created=1, flows_established=0, flows_current=0)
 
 
-@pytest.mark.parametrize("flags", ["rst", "rst|ack"])
+@pytest.mark.parametrize("flags", ["rst", "rst|ack", "syn|ack|rst"])
 @pytest.mark.parametrize("state", ["syn_sent", "syn_rcvd", "established"])
 def test_rst_removes_flow_silently(family_link, vm, state, flags):
     app, peer = family_link()

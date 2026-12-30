@@ -467,8 +467,9 @@ Accepts:
 - `RST` → destroy flow
 - ordinary ACK-shaped packets (ACK required, PSH optional, no SYN/RST/FIN/URG) that do not complete the handshake → silently ignore; retain queue and retry/lifetime state
 
-A `SYN|ACK` with any other `ack`, with payload, or with an extra flag is a
-malformed control: send `RST|ACK` and destroy the flow, including its queued UDP.
+A `SYN|ACK` with any other `ack`, with payload, or with `FIN`, `PSH` or `URG` set
+is a malformed control: send `RST|ACK` and destroy the flow, including its queued
+UDP. If `RST` is set, the `RST` rule above applies instead, without a reply.
 
 On valid `SYN|ACK`:
 
@@ -549,7 +550,7 @@ Entered when a selector-matched inbound `SYN` arrives and no existing flow owns 
 
 Validation:
 
-- bare `SYN` only (`SYN` set, no `ACK`, no payload, no other control flags; `PSH` and `URG` count as such)
+- bare `SYN` only (`SYN` set, no `ACK`, `RST`, `FIN`, `PSH` or `URG`, no payload)
 - `seq % 4095 == 0`
 - tuple passes selector policy
 
