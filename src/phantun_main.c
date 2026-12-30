@@ -203,7 +203,7 @@ static void phantun_tx_meta_from_view(const struct sk_buff *skb, const struct ph
     const struct sock *sk;
 
     pht_tx_meta_init(meta);
-    if (!meta || !skb || !view)
+    if (!skb || !view)
         return;
 
     meta->mark = skb->mark;
@@ -554,13 +554,12 @@ static bool phantun_response_enabled(void) {
     return phantun_request_enabled() && phantun_cfg.handshake_response_len > 0;
 }
 
-static int phantun_send_flow_rst(struct pht_flow *flow, struct net *net) {
+static void phantun_send_flow_rst(struct pht_flow *flow, struct net *net) {
     struct pht_endpoint_pair ep;
     struct pht_tx_meta meta;
     u32 seq;
     u32 ack;
     int ifindex;
-    int ret;
 
     spin_lock_bh(&flow->lock);
     ep = flow->endpoints;
@@ -569,12 +568,10 @@ static int phantun_send_flow_rst(struct pht_flow *flow, struct net *net) {
     meta = flow->local_tx_meta;
     spin_unlock_bh(&flow->lock);
 
-    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_RST, NULL, 0, &meta, &ifindex);
-    if (!ret) {
+    if (!pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_RST, NULL, 0, &meta, &ifindex)) {
         pht_flow_set_egress_ifindex(flow, ifindex);
         pht_stats_inc(PHT_STAT_RST_SENT);
     }
-    return ret;
 }
 
 /* Returns 0 for a successful emit, a stale-generation drop, or a transient
@@ -620,7 +617,7 @@ static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_
         spin_unlock_bh(&flow->tx_lock);
         return 0;
     }
-    if (persist_meta && meta)
+    if (persist_meta)
         flow->local_tx_meta = *meta;
     seq = flow->seq;
     ack = flow->ack;
@@ -637,7 +634,7 @@ static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_
             flow->last_activity_jiffies = jiffies;
             flow->last_established_payload_tx_jiffies = get_jiffies_64();
             flow->egress_ifindex = ifindex;
-            if (persist_meta && meta)
+            if (persist_meta)
                 flow->local_tx_meta = *meta;
         }
         spin_unlock_bh(&flow->lock);
@@ -686,14 +683,13 @@ static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_
     return ret;
 }
 
-/* @reply_meta is an emission-only override for responder replies generated
- * directly from an inbound fake-TCP packet. When NULL, use the cached local
- * outbound policy context for retransmits and other synthetic packets.
+/* @reply_meta comes from the inbound fake-TCP packet being answered. It applies
+ * to this emission only and must not be persisted in the flow; retransmits and
+ * other synthetic packets use the flow's cached local_tx_meta instead.
  */
 static int phantun_send_synack(struct pht_flow *flow, struct net *net,
                                const struct pht_tx_meta *reply_meta) {
     struct pht_endpoint_pair ep;
-    struct pht_tx_meta meta;
     u32 seq;
     u32 ack;
     int ifindex;
@@ -703,11 +699,10 @@ static int phantun_send_synack(struct pht_flow *flow, struct net *net,
     ep = flow->endpoints;
     seq = flow->local_isn;
     ack = flow->peer_syn_next;
-    meta = reply_meta ? *reply_meta : flow->local_tx_meta;
     spin_unlock_bh(&flow->lock);
 
-    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_SYN | PHT_TCP_FLAG_ACK, NULL, 0, &meta,
-                            &ifindex);
+    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_SYN | PHT_TCP_FLAG_ACK, NULL, 0,
+                            reply_meta, &ifindex);
     if (!ret)
         pht_flow_set_egress_ifindex(flow, ifindex);
     return ret;
@@ -763,7 +758,6 @@ static int phantun_send_handshake_request(struct pht_flow *flow, struct net *net
 static int phantun_send_handshake_response(struct pht_flow *flow, struct net *net,
                                            const struct pht_tx_meta *reply_meta) {
     struct pht_endpoint_pair ep;
-    struct pht_tx_meta meta;
     u32 seq;
     u32 ack;
     size_t resp_len = phantun_cfg.handshake_response_len;
@@ -774,11 +768,10 @@ static int phantun_send_handshake_response(struct pht_flow *flow, struct net *ne
     ep = flow->endpoints;
     seq = flow->local_isn + 1;
     ack = flow->ack;
-    meta = reply_meta ? *reply_meta : flow->local_tx_meta;
     spin_unlock_bh(&flow->lock);
 
     ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_ACK, phantun_cfg.handshake_response,
-                            resp_len, &meta, &ifindex);
+                            resp_len, reply_meta, &ifindex);
     if (!ret) {
         spin_lock_bh(&flow->lock);
         if (flow->state != PHT_FLOW_STATE_DEAD) {
@@ -794,7 +787,6 @@ static int phantun_send_handshake_response(struct pht_flow *flow, struct net *ne
 static int phantun_send_idle_ack(struct pht_flow *flow, struct net *net,
                                  const struct pht_tx_meta *reply_meta) {
     struct pht_endpoint_pair ep;
-    struct pht_tx_meta meta;
     u32 seq;
     u32 ack;
     int ifindex;
@@ -804,10 +796,9 @@ static int phantun_send_idle_ack(struct pht_flow *flow, struct net *net,
     ep = flow->endpoints;
     seq = flow->seq;
     ack = flow->ack;
-    meta = reply_meta ? *reply_meta : flow->local_tx_meta;
     spin_unlock_bh(&flow->lock);
 
-    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_ACK, NULL, 0, &meta, &ifindex);
+    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_ACK, NULL, 0, reply_meta, &ifindex);
     if (!ret) {
         spin_lock_bh(&flow->lock);
         if (flow->state != PHT_FLOW_STATE_DEAD) {
@@ -878,14 +869,6 @@ static void phantun_discard_queued_udp_translation_failure(struct pht_flow *flow
 
     phantun_account_udp_translation_failure();
     kfree_skb(queued_skb);
-}
-
-static bool phantun_payload_exceeds_udp_reinject_limit(const struct pht_l4_view *view) {
-    if (view->family == AF_INET)
-        return view->payload_len > PHT_V4_MAX_UDP_PAYLOAD_LEN;
-    if (view->family == AF_INET6)
-        return view->payload_len > PHT_V6_MAX_UDP_PAYLOAD_LEN;
-    return true;
 }
 
 static int phantun_reinject_inbound_payload(const struct pht_endpoint_pair *ep,
@@ -1001,7 +984,7 @@ static bool phantun_should_suppress_idle_ack(struct pht_flow *flow) {
 static void phantun_prepare_payload_locked(struct pht_flow *flow, const struct pht_l4_view *view,
                                            bool reinject, struct phantun_rx_action *action) {
     lockdep_assert_held(&flow->lock);
-    if (view->payload_len && phantun_payload_exceeds_udp_reinject_limit(view)) {
+    if (view->payload_len > pht_udp_max_payload_len(view->family)) {
         action->kind = PHT_RX_REJECT_OVERSIZED;
         return;
     }
@@ -1488,7 +1471,6 @@ struct phantun_pre_routing_snapshot {
     enum pht_flow_role role;
     u32 local_isn;
     u32 peer_syn_next;
-    bool had_queued;
 };
 
 /* Sequence windows of an ESTABLISHED generation displaced by a replacement
@@ -1774,7 +1756,7 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
     }
 
     ret = phantun_flush_queued_udp(flow, ctx->net, &flushed_payload);
-    if (!ret && !phantun_request_enabled() && (!snap->had_queued || !flushed_payload)) {
+    if (!ret && !phantun_request_enabled() && !flushed_payload) {
         ret = phantun_send_idle_ack(flow, ctx->net, &ctx->tx_meta);
         if (phantun_io_error_is_transient(ret))
             ret = 0;
@@ -2040,7 +2022,6 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
     snap.role = flow->role;
     snap.local_isn = flow->local_isn;
     snap.peer_syn_next = flow->peer_syn_next;
-    snap.had_queued = flow->queued_skb != NULL;
     if (snap.state == PHT_FLOW_STATE_ESTABLISHED)
         quarantined = phantun_flow_should_drop_quarantined_packet_locked(flow, &ctx->view);
     spin_unlock_bh(&flow->lock);

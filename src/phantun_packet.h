@@ -77,6 +77,8 @@ struct pht_endpoint_pair {
  * are copied onto the generated fake-TCP skb and, where the kernel route lookup
  * consumes them, into pht_tx_route_key. priority stays per-skb policy state;
  * oif is only an explicit socket/device binding, not the resolved egress dev.
+ * Helpers taking this metadata for a send require a non-NULL pointer;
+ * pht_tx_meta_init() supplies the neutral defaults.
  */
 struct pht_tx_meta {
     u32 mark;

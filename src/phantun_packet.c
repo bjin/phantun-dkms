@@ -54,37 +54,22 @@ unsigned int pht_udp_max_payload_len(u8 family) {
 }
 
 void pht_tx_meta_init(struct pht_tx_meta *meta) {
-    if (!meta)
-        return;
-
     memset(meta, 0, sizeof(*meta));
     meta->uid = GLOBAL_ROOT_UID;
-}
-
-static u32 pht_tx_meta_mark(const struct pht_tx_meta *meta) { return meta ? meta->mark : 0; }
-
-static u32 pht_tx_meta_priority(const struct pht_tx_meta *meta) {
-    return meta ? meta->priority : 0;
-}
-
-static int pht_tx_meta_oif(const struct pht_tx_meta *meta) { return meta ? meta->oif : 0; }
-
-static kuid_t pht_tx_meta_uid(const struct pht_tx_meta *meta) {
-    return meta ? meta->uid : GLOBAL_ROOT_UID;
 }
 
 static void pht_tx_meta_apply_skb(struct sk_buff *skb, const struct pht_tx_meta *meta) {
     if (!skb)
         return;
 
-    skb->mark = pht_tx_meta_mark(meta);
-    skb->priority = pht_tx_meta_priority(meta);
+    skb->mark = meta->mark;
+    skb->priority = meta->priority;
 }
 
 static void pht_tx_meta_apply_ipv4_header(struct sk_buff *skb, const struct pht_tx_meta *meta) {
     struct iphdr *iph;
 
-    if (!skb || !meta)
+    if (!skb)
         return;
 
     iph = ip_hdr(skb);
@@ -101,7 +86,7 @@ static void pht_tx_meta_apply_ipv4_header(struct sk_buff *skb, const struct pht_
 static void pht_tx_meta_apply_ipv6_header(struct sk_buff *skb, const struct pht_tx_meta *meta) {
     struct ipv6hdr *ip6h;
 
-    if (!skb || !meta)
+    if (!skb)
         return;
 
     ip6h = ipv6_hdr(skb);
@@ -127,20 +112,18 @@ int pht_tx_route_key_init(struct pht_tx_route_key *key, const struct pht_endpoin
     key->local_port = ep->local_port;
     key->remote_port = ep->remote_port;
     key->scope_ifindex = ep->scope_ifindex;
-    key->mark = pht_tx_meta_mark(meta);
-    key->oif = pht_tx_meta_oif(meta);
-    key->uid = pht_tx_meta_uid(meta);
+    key->mark = meta->mark;
+    key->oif = meta->oif;
+    key->uid = meta->uid;
 
     switch (key->family) {
     case AF_INET:
-        key->v4_tos = meta ? meta->v4_tos : 0;
+        key->v4_tos = meta->v4_tos;
         return 0;
 #if IS_ENABLED(CONFIG_IPV6)
     case AF_INET6:
-        if (meta) {
-            key->v6.priority = meta->v6_priority;
-            memcpy(key->v6.flow_lbl, meta->v6_flow_lbl, sizeof(key->v6.flow_lbl));
-        }
+        key->v6.priority = meta->v6_priority;
+        memcpy(key->v6.flow_lbl, meta->v6_flow_lbl, sizeof(key->v6.flow_lbl));
         return 0;
 #endif
     default:

@@ -97,15 +97,14 @@ static void pht_flow_free(struct pht_flow *flow) {
     kfree(flow);
 }
 
-static int pht_flow_send_local_rst(struct pht_flow *flow) {
+static void pht_flow_send_local_rst(struct pht_flow *flow) {
     struct pht_endpoint_pair ep;
     struct pht_tx_meta meta;
     u32 seq;
     int ifindex;
-    int ret;
 
     if (!flow || !flow->table || !flow->table->net)
-        return -EINVAL;
+        return;
 
     spin_lock_bh(&flow->lock);
     ep = flow->endpoints;
@@ -113,13 +112,11 @@ static int pht_flow_send_local_rst(struct pht_flow *flow) {
     seq = flow->seq;
     spin_unlock_bh(&flow->lock);
 
-    ret = pht_emit_fake_tcp(flow->table->net, &ep, seq, 0, PHT_TCP_FLAG_RST, NULL, 0, &meta,
-                            &ifindex);
-    if (!ret) {
+    if (!pht_emit_fake_tcp(flow->table->net, &ep, seq, 0, PHT_TCP_FLAG_RST, NULL, 0, &meta,
+                           &ifindex)) {
         pht_flow_set_egress_ifindex(flow, ifindex);
         pht_stats_inc(PHT_STAT_RST_SENT);
     }
-    return ret;
 }
 
 static int pht_flow_retransmit_now(struct pht_flow *flow) {
@@ -160,7 +157,7 @@ static int pht_flow_retransmit_now(struct pht_flow *flow) {
     return ret;
 }
 
-static bool pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst);
+static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst);
 static void pht_flow_queue_finalize(struct pht_flow *flow, bool send_rst);
 
 static void pht_flow_finalize_worker(struct work_struct *work);
@@ -484,12 +481,11 @@ static void pht_flow_detach_all(struct pht_flow_table *table, struct list_head *
  * trigger packet. The matching RST is sent later, after the flow is detached
  * and no bucket or flow lock is held.
  */
-static bool pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list_head *expired,
+static void pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list_head *expired,
                                        struct list_head *keepalives,
                                        struct sk_buff_head *reinject_list) {
     unsigned int i;
     unsigned long now = jiffies;
-    bool found = false;
 
     for (i = 0; i < PHT_FLOW_BUCKETS; i++) {
         struct pht_flow_bucket *bucket = &table->buckets[i];
@@ -556,12 +552,9 @@ static bool pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list
             hlist_del_init(&flow->hnode);
             pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
             list_add_tail(&flow->gc_node, expired);
-            found = true;
         }
         spin_unlock_bh(&bucket->lock);
     }
-
-    return found;
 }
 
 /* Keepalive candidates are collected under bucket locks with a temporary ref,
@@ -951,13 +944,12 @@ struct pht_flow *pht_flow_create(struct pht_flow_table *table, const struct pht_
     return flow;
 }
 
-static bool pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst) {
+static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst) {
     struct pht_flow_bucket *bucket;
     u32 idx;
-    bool removed = false;
 
     if (!flow || !flow->table)
-        return false;
+        return;
 
     idx = pht_flow_hash_key(flow->table, &flow->endpoints);
     bucket = &flow->table->buckets[idx];
@@ -966,11 +958,8 @@ static bool pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_
         hlist_del_init(&flow->hnode);
         pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
         pht_flow_queue_finalize(flow, send_rst);
-        removed = true;
     }
     spin_unlock_bh(&bucket->lock);
-
-    return removed;
 }
 
 static int pht_flow_admit_half_open_locked(struct pht_flow_table *table, struct pht_flow *flow) {
@@ -1278,22 +1267,14 @@ void pht_flow_set_egress_ifindex(struct pht_flow *flow, int ifindex) {
     spin_unlock_bh(&flow->lock);
 }
 
-/* Queue metadata is exact per-skb metadata. The persistent local transmit
- * context is updated by every intercepted local outbound UDP packet before the
- * queue decision, including packets dropped because the bounded queue is full.
- */
-static void pht_flow_store_queued_tx_meta_locked(struct pht_flow *flow,
-                                                 const struct pht_tx_meta *meta) {
-    if (meta)
-        flow->queued_tx_meta = *meta;
-    else
-        pht_tx_meta_init(&flow->queued_tx_meta);
-}
-
 /* Only QUEUED transfers @skb. FULL retains ownership with the caller, while
  * RETRY asks LOCAL_OUT to dispatch against fresh state without touching skb or
  * metadata. Completion uses this lock too, so no stale half-open snapshot can
  * enqueue after the completion flush.
+ *
+ * Queue metadata is exact per-skb metadata. The persistent local transmit
+ * context is updated by every intercepted local outbound UDP packet before the
+ * queue decision, including packets dropped because the bounded queue is full.
  */
 enum pht_flow_queue_result pht_flow_queue_half_open_skb(struct pht_flow *flow, struct sk_buff *skb,
                                                         const struct pht_tx_meta *meta) {
@@ -1304,11 +1285,10 @@ enum pht_flow_queue_result pht_flow_queue_half_open_skb(struct pht_flow *flow, s
         spin_unlock_bh(&flow->lock);
         return PHT_FLOW_QUEUE_RETRY;
     }
-    if (meta)
-        flow->local_tx_meta = *meta;
+    flow->local_tx_meta = *meta;
     if (!flow->queued_skb) {
         flow->queued_skb = skb;
-        pht_flow_store_queued_tx_meta_locked(flow, meta);
+        flow->queued_tx_meta = *meta;
         flow->last_activity_jiffies = jiffies;
         result = PHT_FLOW_QUEUE_QUEUED;
     }
@@ -1333,7 +1313,7 @@ void pht_flow_set_queued_skb(struct pht_flow *flow, struct sk_buff *skb,
     spin_lock_bh(&flow->lock);
     old = flow->queued_skb;
     flow->queued_skb = skb;
-    pht_flow_store_queued_tx_meta_locked(flow, meta);
+    flow->queued_tx_meta = *meta;
     spin_unlock_bh(&flow->lock);
 
     kfree_skb(old);
