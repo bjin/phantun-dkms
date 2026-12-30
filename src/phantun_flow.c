@@ -37,9 +37,6 @@ struct pht_retired_flow {
     unsigned long expires_jiffies;
 };
 
-static void pht_flow_tx_dst_cache_reset(struct pht_flow_tx_dst_cache *cache);
-static struct dst_entry *pht_flow_tx_dst_cache_reset_locked(struct pht_flow_tx_dst_cache *cache);
-
 static unsigned int pht_addr_hash_words(const struct pht_addr *addr, u32 *words) {
     switch (addr->family) {
     case AF_INET:
@@ -53,13 +50,6 @@ static unsigned int pht_addr_hash_words(const struct pht_addr *addr, u32 *words)
     default:
         return 0;
     }
-}
-
-static bool pht_endpoint_pair_equal(const struct pht_endpoint_pair *a,
-                                    const struct pht_endpoint_pair *b) {
-    return a && b && a->local_port == b->local_port && a->remote_port == b->remote_port &&
-           a->scope_ifindex == b->scope_ifindex && pht_addr_equal(&a->local_addr, &b->local_addr) &&
-           pht_addr_equal(&a->remote_addr, &b->remote_addr);
 }
 
 static u32 pht_flow_hash_key(const struct pht_flow_table *table,
@@ -79,7 +69,23 @@ static u32 pht_flow_hash_key(const struct pht_flow_table *table,
     return jhash2(key, words, table->hash_seed) & (PHT_FLOW_BUCKETS - 1);
 }
 
-static void pht_flow_reset_tx_dst_cache(struct pht_flow *flow) {
+/*
+ * tx_dst_cache refcount invariant:
+ * - a non-empty cache owns exactly one dst reference;
+ * - a cache hit calls dst_check() and dst_hold() under flow->lock for the skb;
+ * - a miss performs fresh lookup without holding flow->lock;
+ * - successful publish transfers the lookup reference into the cache and uses
+ *   dst_clone() for the skb;
+ * - reset/replacement returns the old cache ref and releases it after unlock.
+ */
+static struct dst_entry *pht_flow_tx_dst_cache_reset_locked(struct pht_flow_tx_dst_cache *cache) {
+    struct dst_entry *old = cache->dst;
+
+    memset(cache, 0, sizeof(*cache));
+    return old;
+}
+
+static void pht_flow_tx_dst_cache_reset(struct pht_flow *flow) {
     struct dst_entry *dst;
 
     if (!flow)
@@ -92,7 +98,7 @@ static void pht_flow_reset_tx_dst_cache(struct pht_flow *flow) {
 }
 
 static void pht_flow_free(struct pht_flow *flow) {
-    pht_flow_tx_dst_cache_reset(&flow->tx_dst_cache);
+    dst_release(flow->tx_dst_cache.dst);
     kfree_skb(flow->queued_skb);
     kfree(flow);
 }
@@ -440,7 +446,7 @@ static void pht_flow_finalize_one(struct pht_flow *flow) {
 
     if (send_rst)
         pht_flow_send_control(flow, PHT_CONTROL_TEARDOWN_RST, NULL);
-    pht_flow_reset_tx_dst_cache(flow);
+    pht_flow_tx_dst_cache_reset(flow);
     pht_flow_shutdown_retransmit_sync(flow);
     pht_flow_put(flow);
 }
@@ -728,36 +734,6 @@ void pht_flow_put(struct pht_flow *flow) {
         pht_flow_free(flow);
 }
 
-/*
- * tx_dst_cache refcount invariant:
- * - cache owns exactly one dst reference while valid;
- * - a cache hit calls dst_check() and dst_hold() under flow->lock for the skb;
- * - a miss performs fresh lookup without holding flow->lock;
- * - successful publish transfers the lookup reference into the cache and uses
- *   dst_clone() for the skb;
- * - reset/replacement returns the old cache ref and releases it after unlock.
- */
-static struct dst_entry *pht_flow_tx_dst_cache_reset_locked(struct pht_flow_tx_dst_cache *cache) {
-    struct dst_entry *old;
-
-    if (!cache)
-        return NULL;
-
-    old = cache->dst;
-    cache->dst = NULL;
-    memset(&cache->key, 0, sizeof(cache->key));
-    cache->cookie = 0;
-    cache->ifindex = 0;
-    cache->valid = false;
-    return old;
-}
-
-static void pht_flow_tx_dst_cache_reset(struct pht_flow_tx_dst_cache *cache) {
-    struct dst_entry *old = pht_flow_tx_dst_cache_reset_locked(cache);
-
-    dst_release(old);
-}
-
 static struct dst_entry *pht_flow_tx_dst_cache_get_locked(struct pht_flow_tx_dst_cache *cache,
                                                           const struct pht_tx_route_key *key,
                                                           struct dst_entry **stale_dst,
@@ -768,7 +744,7 @@ static struct dst_entry *pht_flow_tx_dst_cache_get_locked(struct pht_flow_tx_dst
         *stale_dst = NULL;
     if (out_ifindex)
         *out_ifindex = 0;
-    if (!cache || !cache->valid || !cache->dst || !pht_tx_route_key_equal(&cache->key, key))
+    if (!cache || !cache->dst || !pht_tx_route_key_equal(&cache->key, key))
         return NULL;
 
     dst = dst_check(cache->dst, cache->cookie);
@@ -801,29 +777,16 @@ pht_flow_tx_dst_cache_store_locked(struct pht_flow_tx_dst_cache *cache,
     cache->key = *key;
     cache->cookie = route->cookie;
     cache->ifindex = route->ifindex;
-    cache->valid = true;
     return old;
 }
 
-static bool pht_flow_tx_cache_key_matches_flow_locked(const struct pht_flow *flow,
-                                                      const struct pht_tx_route_key *key) {
-    struct pht_endpoint_pair ep;
-
-    if (!flow || !key)
-        return false;
-
-    ep.local_addr = key->local_addr;
-    ep.remote_addr = key->remote_addr;
-    ep.local_port = key->local_port;
-    ep.remote_port = key->remote_port;
-    ep.scope_ifindex = key->scope_ifindex;
-    return pht_endpoint_pair_equal(&flow->endpoints, &ep);
-}
-
+/* @key describes the packet being sent, not @flow, so this also catches a
+ * caller that passed endpoints of a different tuple.
+ */
 static bool pht_flow_tx_cache_generation_matches_locked(const struct pht_flow *flow,
                                                         const struct pht_tx_route_key *key) {
-    return flow && flow->state == PHT_FLOW_STATE_ESTABLISHED &&
-           pht_flow_tx_cache_key_matches_flow_locked(flow, key);
+    return flow->state == PHT_FLOW_STATE_ESTABLISHED &&
+           pht_endpoint_pair_equal(&flow->endpoints, &key->ep);
 }
 
 int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
@@ -875,7 +838,7 @@ int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_en
         pht_stats_inc(PHT_STAT_ROUTE_CACHE_HITS);
         if (out_ifindex)
             *out_ifindex = ifindex;
-        return pht_tx_fake_tcp_with_dst(net, skb, key.family, send_dst);
+        return pht_tx_fake_tcp_with_dst(net, skb, ep->local_addr.family, send_dst);
     }
 
     pht_stats_inc(PHT_STAT_ROUTE_CACHE_MISSES);
@@ -904,7 +867,7 @@ int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_en
 
     if (out_ifindex)
         *out_ifindex = ifindex;
-    return pht_tx_fake_tcp_with_dst(net, skb, key.family, send_dst);
+    return pht_tx_fake_tcp_with_dst(net, skb, ep->local_addr.family, send_dst);
 }
 
 struct pht_flow *pht_flow_lookup(struct pht_flow_table *table, const struct pht_endpoint_pair *ep) {
@@ -1278,7 +1241,7 @@ void pht_flow_retire(struct pht_flow *flow) {
         spin_unlock_bh(&bucket->lock);
         /* DEAD blocks new queue admission; the caller still owns a flow ref. */
         kfree_skb(queued_skb);
-        pht_flow_reset_tx_dst_cache(flow);
+        pht_flow_tx_dst_cache_reset(flow);
         pht_pr_warn_rl("keeping DEAD flow tombstone after retired metadata allocation failure\n");
         pht_flow_cancel_retransmit(flow);
         return;
@@ -1496,7 +1459,7 @@ struct pht_flow_invalidate_match {
 static bool pht_flow_matches_egress_ifindex_locked(const struct pht_flow *flow,
                                                    const struct pht_flow_invalidate_match *match) {
     return (flow->egress_ifindex > 0 && flow->egress_ifindex == match->egress_ifindex) ||
-           (flow->tx_dst_cache.valid && flow->tx_dst_cache.ifindex > 0 &&
+           (flow->tx_dst_cache.dst && flow->tx_dst_cache.ifindex > 0 &&
             flow->tx_dst_cache.ifindex == match->egress_ifindex);
 }
 

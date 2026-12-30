@@ -71,6 +71,13 @@ struct pht_endpoint_pair {
     int scope_ifindex;
 };
 
+static inline bool pht_endpoint_pair_equal(const struct pht_endpoint_pair *a,
+                                           const struct pht_endpoint_pair *b) {
+    return a && b && a->local_port == b->local_port && a->remote_port == b->remote_port &&
+           a->scope_ifindex == b->scope_ifindex && pht_addr_equal(&a->local_addr, &b->local_addr) &&
+           pht_addr_equal(&a->remote_addr, &b->remote_addr);
+}
+
 /*
  * Per-send transmit metadata captured at the interception point. These fields
  * are copied onto the generated fake-TCP skb and, where the kernel route lookup
@@ -94,14 +101,11 @@ struct pht_tx_meta {
  * endpoint identity, scope/oif fallback, mark, uid, IPv4 TOS, and IPv6
  * priority/flowlabel. skb->priority is applied to each emitted skb by
  * pht_tx_meta but is deliberately not a route-cache discriminator.
+ * pht_tx_route_key_init() guarantees that both addresses in @ep share one
+ * family, which also selects the union member.
  */
 struct pht_tx_route_key {
-    u8 family;
-    struct pht_addr local_addr;
-    struct pht_addr remote_addr;
-    __be16 local_port;
-    __be16 remote_port;
-    int scope_ifindex;
+    struct pht_endpoint_pair ep;
     u32 mark;
     int oif;
     kuid_t uid;

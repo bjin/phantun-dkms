@@ -98,15 +98,14 @@ struct net;
 struct pht_flow_table;
 
 /* Single-entry route cache for established payload sends. Protected by the
- * owning flow lock; when valid, @dst owns one reference and @key/@cookie
- * identify the route generation that produced it.
+ * owning flow lock. The cache is empty while @dst is NULL; otherwise it owns
+ * one reference and @key/@cookie identify the route generation that produced it.
  */
 struct pht_flow_tx_dst_cache {
     struct dst_entry *dst;
     struct pht_tx_route_key key;
     u32 cookie;
     int ifindex;
-    bool valid;
 };
 
 struct pht_flow {

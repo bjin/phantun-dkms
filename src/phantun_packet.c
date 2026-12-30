@@ -106,17 +106,12 @@ int pht_tx_route_key_init(struct pht_tx_route_key *key, const struct pht_endpoin
         return -EINVAL;
 
     memset(key, 0, sizeof(*key));
-    key->family = ep->local_addr.family;
-    key->local_addr = ep->local_addr;
-    key->remote_addr = ep->remote_addr;
-    key->local_port = ep->local_port;
-    key->remote_port = ep->remote_port;
-    key->scope_ifindex = ep->scope_ifindex;
+    key->ep = *ep;
     key->mark = meta->mark;
     key->oif = meta->oif;
     key->uid = meta->uid;
 
-    switch (key->family) {
+    switch (ep->local_addr.family) {
     case AF_INET:
         key->v4_tos = meta->v4_tos;
         return 0;
@@ -134,14 +129,11 @@ int pht_tx_route_key_init(struct pht_tx_route_key *key, const struct pht_endpoin
 bool pht_tx_route_key_equal(const struct pht_tx_route_key *a, const struct pht_tx_route_key *b) {
     if (!a || !b)
         return false;
-    if (a->family != b->family || a->local_port != b->local_port ||
-        a->remote_port != b->remote_port || a->scope_ifindex != b->scope_ifindex ||
-        a->mark != b->mark || a->oif != b->oif || !uid_eq(a->uid, b->uid) ||
-        !pht_addr_equal(&a->local_addr, &b->local_addr) ||
-        !pht_addr_equal(&a->remote_addr, &b->remote_addr))
+    if (a->mark != b->mark || a->oif != b->oif || !uid_eq(a->uid, b->uid) ||
+        !pht_endpoint_pair_equal(&a->ep, &b->ep))
         return false;
 
-    switch (a->family) {
+    switch (a->ep.local_addr.family) {
     case AF_INET:
         return a->v4_tos == b->v4_tos;
     case AF_INET6:
@@ -157,14 +149,14 @@ static int pht_tx_fake_tcp_route_v4(struct net *net, const struct pht_tx_route_k
     struct flowi4 fl4;
     struct rtable *rt;
 
-    if (!net || !key || !route || key->family != AF_INET)
+    if (!net || !key || !route || key->ep.local_addr.family != AF_INET)
         return -EINVAL;
 
     memset(route, 0, sizeof(*route));
     memset(&fl4, 0, sizeof(fl4));
     flowi4_init_output(&fl4, key->oif, key->mark, key->v4_tos, RT_SCOPE_UNIVERSE, IPPROTO_TCP, 0,
-                       key->remote_addr.v4, key->local_addr.v4, key->remote_port, key->local_port,
-                       key->uid);
+                       key->ep.remote_addr.v4, key->ep.local_addr.v4, key->ep.remote_port,
+                       key->ep.local_port, key->uid);
     rt = ip_route_output_key(net, &fl4);
     if (IS_ERR(rt))
         return PTR_ERR(rt);
@@ -191,20 +183,20 @@ static int pht_tx_fake_tcp_route_v6(struct net *net, const struct pht_tx_route_k
     struct dst_entry *dst;
     int ret;
 
-    if (!net || !key || !route || key->family != AF_INET6)
+    if (!net || !key || !route || key->ep.local_addr.family != AF_INET6)
         return -EINVAL;
 
     memset(route, 0, sizeof(*route));
     memset(&fl6, 0, sizeof(fl6));
     fl6.flowi6_proto = IPPROTO_TCP;
-    fl6.flowi6_oif = key->oif ? key->oif : key->scope_ifindex;
+    fl6.flowi6_oif = key->oif ? key->oif : key->ep.scope_ifindex;
     fl6.flowi6_mark = key->mark;
     fl6.flowi6_uid = key->uid;
     fl6.flowlabel = pht_tx_route_key_v6_flowlabel(key);
-    fl6.daddr = key->remote_addr.v6;
-    fl6.saddr = key->local_addr.v6;
-    fl6.fl6_dport = key->remote_port;
-    fl6.fl6_sport = key->local_port;
+    fl6.daddr = key->ep.remote_addr.v6;
+    fl6.saddr = key->ep.local_addr.v6;
+    fl6.fl6_dport = key->ep.remote_port;
+    fl6.fl6_sport = key->ep.local_port;
 
     dst = ip6_route_output(net, NULL, &fl6);
     ret = dst->error;
@@ -230,7 +222,7 @@ int pht_tx_fake_tcp_route(struct net *net, const struct pht_tx_route_key *key,
     if (!key)
         return -EINVAL;
 
-    switch (key->family) {
+    switch (key->ep.local_addr.family) {
     case AF_INET:
         return pht_tx_fake_tcp_route_v4(net, key, route);
     case AF_INET6:
@@ -661,7 +653,7 @@ static int pht_tx_fake_tcp(struct net *net, struct sk_buff *skb, const struct ph
 
     if (out_ifindex)
         *out_ifindex = route.ifindex;
-    return pht_tx_fake_tcp_with_dst(net, skb, key.family, route.dst);
+    return pht_tx_fake_tcp_with_dst(net, skb, ep->local_addr.family, route.dst);
 }
 
 int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
