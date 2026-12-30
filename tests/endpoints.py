@@ -210,6 +210,12 @@ class RawPeer:
         if self.queue:
             self._fail(f"expected no reply, got {', '.join(map(str, self.queue))}")
 
+    def drop_pure_acks(self):
+        """Discard pure ACKs sent so far. The module may skip the ACK for a payload
+        within 250 ms of sending one itself, so whether it comes depends on timing."""
+        self.barrier()
+        self.queue = [segment for segment in self.queue if segment.payload or segment.flags != wire.TCP_FLAGS["ack"]]
+
     # Handshakes
 
     def accept(self, isn, final_payload=b""):

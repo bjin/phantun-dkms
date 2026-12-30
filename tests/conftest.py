@@ -23,6 +23,7 @@ from helpers import (
     NS_ADDR_B,
     NS_B,
     PORTS_A,
+    PORTS_B,
     RAW_PEER_PORT,
     VETH_A,
     VETH_B,
@@ -487,6 +488,23 @@ def ipv6_runtime(phantun_module):
     # Request via @pytest.mark.usefixtures("ipv6_runtime") on tests that need
     # this module build to load with ip_families=ipv6.
     require_runtime_ipv6_support(phantun_module)
+
+
+@pytest.fixture
+def module_link(phantun_module, vm):
+    """Return a function that loads the module and connects two managed UDP sockets.
+
+    It returns the sockets in NS_A and NS_B, with a module endpoint on both sides.
+    """
+
+    def connect(**module_options):
+        load_managed_module(phantun_module, **module_options)
+        ensure_netns_topology(vm)
+        a = Endpoint(NS_A, VETH_A, NS_ADDR_A, PORTS_A[0])
+        b = Endpoint(NS_B, VETH_B, NS_ADDR_B, PORTS_B[0])
+        return UdpSocket(vm, a, b), UdpSocket(vm, b, a)
+
+    return connect
 
 
 @pytest.fixture

@@ -1,6 +1,5 @@
 """Simultaneous-open collisions, generation replacement, replacement protection, quarantine, and retired records."""
 
-import time
 import uuid
 
 import pytest
@@ -16,12 +15,11 @@ from helpers import (
     VETH_A,
     VETH_B,
     assert_completed,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_topology,
-    load_fast_liveness_module,
     make_netns_ingress_flag_drop_probe,
     make_netns_output_flag_probe,
-    make_netns_output_ipv4_pure_ack_probe,
     netns_link_mac,
     parse_guest_json,
     read_module_stats,
@@ -35,21 +33,15 @@ from helpers import (
     wait_for_stat_greater,
 )
 
-
-def wait_for_probe_packets_after(vm, probe, comment, baseline, label, timeout=5):
-    deadline = time.time() + timeout
-    last = baseline
-    while time.time() < deadline:
-        last = probe.packets(vm, comment)
-        if last > baseline:
-            return last
-        time.sleep(0.1)
-    pytest.fail(f"{label}: expected {comment} packets to increase beyond {baseline}, got {last}")
+# Peer ISNs must be aligned to 4095. These two are far enough apart that no test
+# mixes up their sequence ranges.
+OLD_ISN = 4095
+NEW_ISN = 4095 * 500_000
 
 
 def sequence_distance(a, b):
     diff = (a - b) & 0xFFFFFFFF
-    return diff if diff < 0x80000000 else 0x100000000 - diff
+    return min(diff, 0x100000000 - diff)
 
 
 @pytest.mark.parametrize("saturate_remote", [False, True])
@@ -413,1204 +405,148 @@ def test_late_collision_gets_full_responder_budget(phantun_module, vm):
         cleanup_netns_topology(vm)
 
 
-def test_established_bare_syn_replacement(phantun_module, vm):
-    load_fast_liveness_module(phantun_module)
-    ensure_netns_topology(vm)
+def test_established_bare_syn_replacement(module_link, vm):
+    app_a, app_b = module_link()
+    app_a.send("old-generation")
+    app_b.expect("old-generation")
+    assert_module_stats(vm, flows_created=2, flows_established=2)
+
+    # Losing its address makes NS_A forget the flow without a RST, so that NS_B
+    # still has the old generation when the next SYN arrives.
+    run_in_netns(vm, NS_A, ["ip", "addr", "del", f"{NS_ADDR_A}/24", "dev", VETH_A])
+    run_in_netns(vm, NS_A, ["ip", "addr", "add", f"{NS_ADDR_A}/24", "dev", VETH_A])
+    assert_module_stats(vm, flows_current=1, rst_sent=0)
+
+    app_a.send("new-generation")
+    app_b.expect("new-generation")
+    app_b.send("reply")
+    app_a.expect("reply")
+    assert_module_stats(vm, replacements_accepted=1, flows_created=4, flows_established=4, flows_current=2, rst_sent=0)
+
+
+def test_replacement_protect_suppresses_initiator_bare_syn_then_expires(raw_link, vm):
+    protect_ms = 2000
+    app, peer = raw_link(replacement_protect_ms=protect_ms)
+    app.send("opening")
+    syn = peer.expect("syn")
+    peer.send("syn|ack", seq=OLD_ISN, ack=syn.seq + 1)
+    final_ack = peer.expect("ack", "opening")
+    peer.seq, peer.ack = OLD_ISN + 1, final_ack.seq + len("opening")
+
+    peer.send("syn", seq=NEW_ISN)
+    peer.expect_silence()
+    assert_module_stats(vm, replacement_protect_dropped=1, replacements_accepted=0)
+    peer.send_data("still-established")
+    app.expect("still-established")
+    peer.drop_pure_acks()
+
+    # Repeat the SYN past the deadline. If a suppressed SYN extended the window,
+    # none of these would ever be accepted.
+    peer.transmit([peer.build("syn", seq=NEW_ISN)] * 55, delay=0.05)
+    accepted = peer.expect("syn|ack", ack=NEW_ISN + 1)
+    protected_for = accepted.time - final_ack.time
+    # The deadline is counted in jiffies, at least 100 per second.
+    assert protected_for >= protect_ms / 1000 - 0.02
+    assert_module_stats(vm, replacements_accepted=1, rst_sent=0)
+
+
+def test_duplicate_synack_is_acknowledged_without_rewinding_sequence(raw_link, vm):
+    app, peer = raw_link()
+    app.send("first")
+    syn = peer.accept(OLD_ISN, final_payload="first")
+    for _ in range(5):
+        peer.send("syn|ack", seq=OLD_ISN, ack=syn.seq + 1)
+        peer.expect("ack", seq=peer.ack, ack=peer.seq)
+    peer.expect_silence()
+    app.send("second")
+    peer.expect("ack", "second", seq=peer.ack, ack=peer.seq)
+    assert_module_stats(vm, flows_created=1, flows_current=1, rst_sent=0)
+
+
+def test_duplicate_syn_is_answered_without_replacing_the_flow(raw_link, vm):
+    app, peer = raw_link()
+    synack = peer.open(OLD_ISN)
+    peer.send("syn", seq=OLD_ISN)
+    peer.expect("syn|ack", seq=synack.seq, ack=OLD_ISN + 1)
+    peer.expect_silence()
+    peer.send_data("same-generation")
+    app.expect("same-generation")
+    assert_module_stats(vm, flows_created=1, flows_current=1, replacements_accepted=0, rst_sent=0)
+
+
+def test_established_syn_fin_is_not_accepted_as_replacement(raw_link, vm):
+    _, peer = raw_link()
+    peer.open(OLD_ISN)
+    peer.send("syn|fin", seq=NEW_ISN)
+    peer.expect("rst|ack")
+    peer.expect_silence()
+    assert_module_stats(vm, flows_current=0, flows_created=1, replacements_accepted=0)
+
+
+def test_reopen_after_invalid_syn_honors_sequence_guard(raw_link, vm):
+    # With the largest guard, half of all aligned ISNs are too close to the
+    # previous generation. If the guard were ignored, ten openings would all
+    # happen to pass once in a thousand runs.
+    guard = (1 << 30) - 1
+    rounds = 11
+    app, peer = raw_link(reopen_guard_bytes=guard)
+    previous_seq = None
+    for index in range(rounds):
+        payload = f"generation-{index}"
+        app.send(payload)
+        syn = peer.accept(OLD_ISN, final_payload=payload)
+        if previous_seq is not None and sequence_distance(syn.seq, previous_seq) < guard:
+            pytest.fail(f"SYN {syn.seq} of generation {index} is within {guard} of the previous {previous_seq}")
+        previous_seq = peer.ack
+
+        # A SYN|ACK that does not belong to this generation destroys the flow.
+        peer.send("syn|ack", seq=12345, ack=1)
+        peer.expect("rst|ack")
+        peer.expect_silence()
+        assert_module_stats(vm, flows_current=0, flows_created=index + 1)
+    assert_module_stats(vm, flows_established=rounds, replacements_accepted=0)
+
 
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-
-    replacement_syn = make_netns_output_flag_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "syn",
-                "comment": "replacement_syn",
-            }
-        ],
-    )
-    replacement_synack = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "syn | ack",
-                "comment": "replacement_synack",
-            }
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-            # 4s sleep below for quarantine expiration requires higher socket timeout
-            "timeout_sec": 20,
-        },
-    )
-
-    try:
-        client_result_1 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(client_result_1, "client send 1")
-
-        baseline_syn = replacement_syn.packets(vm, "replacement_syn")
-        baseline_synack = replacement_synack.packets(vm, "replacement_synack")
-
-        vm.run(["ip", "netns", "exec", NS_B, "nft", "add", "table", "inet", "filter"])
-        vm.run(
-            [
-                "ip",
-                "netns",
-                "exec",
-                NS_B,
-                "nft",
-                "add",
-                "chain",
-                "inet",
-                "filter",
-                "output",
-                "{ type filter hook output priority 10; policy accept; }",
-            ]
-        )
-        vm.run(
-            [
-                "ip",
-                "netns",
-                "exec",
-                NS_B,
-                "nft",
-                "add",
-                "rule",
-                "inet",
-                "filter",
-                "output",
-                f"ip daddr {NS_ADDR_A} drop",
-            ]
-        )
-
-        time.sleep(4)
-        vm.run(["ip", "netns", "exec", NS_B, "nft", "delete", "table", "inet", "filter"])
-
-        client_result_2 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg2"],
-            },
-        )
-        assert_completed(client_result_2, "client send 2")
-
-        if replacement_syn.packets(vm, "replacement_syn") <= baseline_syn:
-            pytest.fail("expected replacement generation SYN from initiator")
-        if replacement_synack.packets(vm, "replacement_synack") <= baseline_synack:
-            pytest.fail("expected replacement generation SYN|ACK from responder")
-
-        server_result = server.communicate(timeout=15)
-        assert_completed(server_result, "server")
-        server_data = parse_guest_json(server_result.stdout, "server stdout")
-        if received_messages(server_data) != ["msg1", "msg2"]:
-            pytest.fail(f"unexpected messages: {received_messages(server_data)!r}")
-    finally:
-        replacement_syn.cleanup(vm)
-        replacement_synack.cleanup(vm)
-        vm.run(
-            ["ip", "netns", "exec", NS_B, "nft", "delete", "table", "inet", "filter"],
-            check=False,
-        )
-
-
-def test_replacement_protect_suppresses_initiator_bare_syn_then_expires(phantun_module, vm):
-    protect_ms = 3000
-    phantun_module.load(
-        managed_netns="all",
-        managed_local_ports=MANAGED_LOCAL_PORTS,
-        keepalive_interval_sec=60,
-        keepalive_misses=2,
-        handshake_retries=20,
-        replacement_protect_ms=protect_ms,
-    )
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    response_probe = make_netns_output_flag_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "syn | ack",
-                "comment": "protect_synack",
-            },
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "rst",
-                "comment": "protect_rst",
-            },
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-            "timeout_sec": 20,
-        },
-    )
-
-    try:
-        client_result_1 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(client_result_1, "client send 1")
-
-        baseline_synack = response_probe.packets(vm, "protect_synack")
-        baseline_rst = response_probe.packets(vm, "protect_rst")
-        baseline_stats = read_module_stats(vm)
-        stale_syn = run_netns_scenario(
-            vm,
-            NS_B,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "target_addr": NS_ADDR_A,
-                "target_port": src_port,
-                "seq": 4095 * 1001,
-                "flags": "syn",
-            },
-        )
-        assert_completed(stale_syn, "inject protected stale SYN")
-        time.sleep(0.5)
-
-        if response_probe.packets(vm, "protect_synack") != baseline_synack:
-            pytest.fail("protected established-initiator bare SYN should not emit SYN|ACK")
-        if response_probe.packets(vm, "protect_rst") != baseline_rst:
-            pytest.fail("protected established-initiator bare SYN should not emit RST")
-        stats = read_module_stats(vm)
-        if stats["replacement_protect_dropped"] <= baseline_stats["replacement_protect_dropped"]:
-            pytest.fail(f"expected replacement_protect_dropped to increase, got {stats!r}")
-
-        client_result_2 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg2"],
-            },
-        )
-        assert_completed(client_result_2, "client send 2 after protected SYN")
-        client_data_2 = parse_guest_json(client_result_2.stdout, "client send 2 stdout")
-        if client_data_2.get("echoed") != ["msg2"]:
-            pytest.fail(f"protected stale SYN disrupted established flow: {client_data_2!r}")
-
-        time.sleep((protect_ms / 1000) + 0.5)
-        baseline_expired_synack = response_probe.packets(vm, "protect_synack")
-        replacement_baseline_stats = read_module_stats(vm)
-        expired_syn = run_netns_scenario(
-            vm,
-            NS_B,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "target_addr": NS_ADDR_A,
-                "target_port": src_port,
-                "seq": 4095 * 1002,
-                "flags": "syn",
-            },
-        )
-        assert_completed(expired_syn, "inject expired-window SYN")
-        wait_for_probe_packets_after(
-            vm,
-            response_probe,
-            "protect_synack",
-            baseline_expired_synack,
-            "expired replacement protection",
-        )
-        replacement_stats = read_module_stats(vm)
-        if replacement_stats["replacements_accepted"] <= replacement_baseline_stats["replacements_accepted"]:
-            pytest.fail(f"expected replacements_accepted to increase, got {replacement_stats!r}")
-
-        server_result = server.communicate(timeout=15)
-        assert_completed(server_result, "server")
-        server_data = parse_guest_json(server_result.stdout, "server stdout")
-        if received_messages(server_data) != ["msg1", "msg2"]:
-            pytest.fail(f"unexpected messages after protected stale SYN: {received_messages(server_data)!r}")
-    finally:
-        response_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
-
-
-def test_established_duplicate_current_generation_syn_dispatch(phantun_module, vm):
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS, keepalive_interval_sec=60)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    capture_syn = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-            "timeout_sec": 10,
-        },
-    )
-    capture_synack = spawn_netns_scenario(
-        vm,
-        NS_A,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "target_addr": NS_ADDR_A,
-            "target_port": src_port,
-            "timeout_sec": 10,
-        },
-    )
-    initiator_probe = make_netns_output_flag_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "ack",
-                "comment": "dup_synack_ack",
-            },
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "rst",
-                "comment": "dup_synack_rst",
-            },
-        ],
-    )
-    responder_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "syn | ack",
-                "comment": "dup_syn_synack",
-            },
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst",
-                "comment": "dup_syn_rst",
-            },
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 1,
-            "timeout_sec": 10,
-        },
-    )
-
-    try:
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(client_result, "client send")
-        server_result = server.communicate(timeout=10)
-        assert_completed(server_result, "server")
-
-        syn_result = capture_syn.communicate(timeout=10)
-        synack_result = capture_synack.communicate(timeout=10)
-        assert_completed(syn_result, "capture opening SYN")
-        assert_completed(synack_result, "capture opening SYN|ACK")
-        syn_data = parse_guest_json(syn_result.stdout, "opening SYN")
-        synack_data = parse_guest_json(synack_result.stdout, "opening SYN|ACK")
-        if syn_data.get("flags") != 0x02:
-            pytest.fail(f"expected captured opening SYN, got {syn_data!r}")
-        if synack_data.get("flags") != 0x12:
-            pytest.fail(f"expected captured opening SYN|ACK, got {synack_data!r}")
-
-        baseline_ack = initiator_probe.packets(vm, "dup_synack_ack")
-        baseline_initiator_rst = initiator_probe.packets(vm, "dup_synack_rst")
-        baseline_stats = read_module_stats(vm)
-        duplicate_synack = run_netns_scenario(
-            vm,
-            NS_B,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "target_addr": NS_ADDR_A,
-                "target_port": src_port,
-                "seq": synack_data["seq"],
-                "ack": synack_data["ack"],
-                "flags": "syn|ack",
-            },
-        )
-        assert_completed(duplicate_synack, "inject duplicate SYN|ACK")
-        wait_for_probe_packets_after(
-            vm,
-            initiator_probe,
-            "dup_synack_ack",
-            baseline_ack,
-            "duplicate current-generation SYN|ACK",
-        )
-        if initiator_probe.packets(vm, "dup_synack_rst") != baseline_initiator_rst:
-            pytest.fail("duplicate current-generation SYN|ACK should not emit RST")
-        if read_module_stats(vm)["flows_created"] != baseline_stats["flows_created"]:
-            pytest.fail("duplicate current-generation SYN|ACK should not replace the flow")
-
-        baseline_synack = responder_probe.packets(vm, "dup_syn_synack")
-        baseline_responder_rst = responder_probe.packets(vm, "dup_syn_rst")
-        baseline_stats = read_module_stats(vm)
-        duplicate_syn = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "seq": syn_data["seq"],
-                "flags": "syn",
-            },
-        )
-        assert_completed(duplicate_syn, "inject duplicate SYN")
-        wait_for_probe_packets_after(
-            vm,
-            responder_probe,
-            "dup_syn_synack",
-            baseline_synack,
-            "duplicate current-generation SYN",
-        )
-        if responder_probe.packets(vm, "dup_syn_rst") != baseline_responder_rst:
-            pytest.fail("duplicate current-generation SYN should not emit RST")
-        if read_module_stats(vm)["flows_created"] != baseline_stats["flows_created"]:
-            pytest.fail("duplicate current-generation SYN should not replace the flow")
-    finally:
-        for process in (server, capture_syn, capture_synack):
-            process.terminate()
-        initiator_probe.cleanup(vm)
-        responder_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
-
-
-def test_duplicate_synack_during_completion_does_not_rewind_sequence(phantun_module, vm):
-    phantun_module.load(
-        managed_netns="all",
-        managed_local_ports=MANAGED_LOCAL_PORTS,
-        keepalive_interval_sec=60,
-        handshake_timeout_ms=800,
-        handshake_retries=20,
-    )
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    payloads = ["race1", "race2", "race3", "race4"]
-    remaining_payloads = payloads[1:]
-    capture_synack = spawn_netns_scenario(
-        vm,
-        NS_A,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "target_addr": NS_ADDR_A,
-            "target_port": src_port,
-            "timeout_sec": 15,
-        },
-    )
-    ack_probe = make_netns_output_ipv4_pure_ack_probe(vm, NS_A, NS_ADDR_A, src_port, NS_ADDR_B, dst_port)
-    rst_probe = make_netns_output_flag_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "rst",
-                "comment": "duplicate_completion_synack_rst",
-            },
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": len(payloads),
-            "timeout_sec": 20,
-        },
-    )
-
-    try:
-        baseline_stats = read_module_stats(vm)
-
-        first_client = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": [payloads[0]],
-                "timeout_sec": 20,
-            },
-        )
-        assert_completed(first_client, "first echo before duplicate SYN|ACK")
-        first_data = parse_guest_json(first_client.stdout, "first echo stdout")
-        if first_data.get("echoed") != [payloads[0]]:
-            pytest.fail(f"unexpected first echo before duplicate SYN|ACK: {first_data!r}")
-
-        synack_result = capture_synack.communicate(timeout=20)
-        assert_completed(synack_result, "capture opening SYN|ACK")
-        synack_data = parse_guest_json(synack_result.stdout, "opening SYN|ACK")
-        if synack_data.get("flags") != 0x12:
-            pytest.fail(f"expected captured opening SYN|ACK, got {synack_data!r}")
-
-        baseline_ack = ack_probe.packets(vm, "pure_ipv4_ack")
-        baseline_rst = rst_probe.packets(vm, "duplicate_completion_synack_rst")
-        duplicate_baseline = read_module_stats(vm)
-        for _ in range(5):
-            duplicate = run_netns_scenario(
-                vm,
-                NS_B,
-                "send_tcp_packet",
-                {
-                    "bind_addr": NS_ADDR_B,
-                    "bind_port": dst_port,
-                    "target_addr": NS_ADDR_A,
-                    "target_port": src_port,
-                    "seq": synack_data["seq"],
-                    "ack": synack_data["ack"],
-                    "flags": "syn|ack",
-                },
-            )
-            assert_completed(duplicate, "inject duplicate SYN|ACK after establishment")
-
-        wait_for_probe_packets_after(
-            vm,
-            ack_probe,
-            "pure_ipv4_ack",
-            baseline_ack,
-            "duplicate SYN|ACK completion ACK",
-        )
-        if rst_probe.packets(vm, "duplicate_completion_synack_rst") != baseline_rst:
-            pytest.fail("duplicate SYN|ACK should not emit RST")
-        if read_module_stats(vm)["flows_created"] != duplicate_baseline["flows_created"]:
-            pytest.fail("duplicate SYN|ACK should not create another flow")
-
-        next_client = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": remaining_payloads,
-                "timeout_sec": 20,
-            },
-        )
-        assert_completed(next_client, "echo after duplicate SYN|ACK")
-        next_data = parse_guest_json(next_client.stdout, "post-duplicate echo stdout")
-        if next_data.get("echoed") != remaining_payloads:
-            pytest.fail(f"unexpected echoed payloads after duplicate SYN|ACKs: {next_data!r}")
-
-        server_result = server.communicate(timeout=30)
-        assert_completed(server_result, "duplicate SYN|ACK completion server")
-        server_data = parse_guest_json(server_result.stdout, "duplicate SYN|ACK completion server stdout")
-        if received_messages(server_data) != payloads:
-            pytest.fail(f"unexpected server payloads after duplicate SYN|ACKs: {server_data!r}")
-
-        stats = read_module_stats(vm)
-        if stats["flows_established"] != baseline_stats["flows_established"] + 2:
-            pytest.fail(f"expected both endpoint flows to establish, before={baseline_stats!r} after={stats!r}")
-    finally:
-        ack_probe.cleanup(vm)
-        rst_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
-
-
-def test_established_syn_fin_is_not_accepted_as_replacement(phantun_module, vm):
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    invalid_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst | ack",
-                "comment": "est_syn_fin_rst",
-            },
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "syn | ack",
-                "comment": "est_syn_fin_synack",
-            },
-        ],
-    )
-    spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-            "timeout_sec": 20,
-        },
-    )
-
-    try:
-        first = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(first, "established baseline echo")
-        baseline_rst = invalid_probe.packets(vm, "est_syn_fin_rst")
-        baseline_synack = invalid_probe.packets(vm, "est_syn_fin_synack")
-
-        run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "flags": "syn|fin",
-                "seq": 4095,
-            },
-        )
-        time.sleep(0.2)
-
-        if invalid_probe.packets(vm, "est_syn_fin_synack") != baseline_synack:
-            pytest.fail("SYN|FIN must not be accepted as an established replacement SYN")
-        if invalid_probe.packets(vm, "est_syn_fin_rst") <= baseline_rst:
-            pytest.fail("SYN|FIN on established flow should be rejected with RST|ACK")
-    finally:
-        invalid_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
-
-
-def test_established_invalid_syn_destroys_flow(phantun_module, vm):
-    reopen_guard_bytes = 1_000_000_000
-    phantun_module.load(
-        managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS, reopen_guard_bytes=reopen_guard_bytes
-    )
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-
-    invalid_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst | ack",
-                "comment": "invalid_rst",
-            },
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "syn | ack",
-                "comment": "invalid_synack",
-            },
-        ],
-    )
-    spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {"bind_addr": NS_ADDR_B, "bind_port": dst_port, "count": 2, "timeout_sec": 20},
-    )
-
-    baseline_stats = read_module_stats(vm)
-
-    try:
-        initial_syn_capture = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "capture_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payload": "",
-                "timeout_sec": 10,
-            },
-        )
-        res1 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(res1, "initial echo client")
-        initial_syn_result = initial_syn_capture.communicate(timeout=10)
-        assert_completed(initial_syn_result, "initial SYN capture")
-        initial_syn = parse_guest_json(initial_syn_result.stdout, "initial SYN capture stdout")
-        if initial_syn["flags"] & 0x02 == 0:
-            pytest.fail(f"expected initial opener to be a SYN: {initial_syn!r}")
-
-        baseline_invalid_rst = invalid_probe.packets(vm, "invalid_rst")
-        baseline_invalid_synack = invalid_probe.packets(vm, "invalid_synack")
-
-        run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "flags": "syn|ack",
-                "seq": 12345,
-                "ack": 1,
-            },
-        )
-        time.sleep(0.2)
-
-        if invalid_probe.packets(vm, "invalid_rst") <= baseline_invalid_rst:
-            pytest.fail("expected RST|ACK in response to invalid established SYN packet")
-        if invalid_probe.packets(vm, "invalid_synack") != baseline_invalid_synack:
-            pytest.fail("invalid established SYN packet must not be accepted as replacement")
-        stats_after_teardown = wait_for_flows_current(vm, baseline_stats["flows_current"], timeout=5)
-        if stats_after_teardown["flows_current"] != baseline_stats["flows_current"]:
-            pytest.fail(
-                f"terminal teardown should return flows_current to baseline: "
-                f"before={baseline_stats!r} after={stats_after_teardown!r}"
-            )
-
-        reopen_syn_capture = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "capture_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payload": "",
-                "timeout_sec": 10,
-            },
-        )
-
-        res2 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg2"],
-                "timeout_sec": 15,
-            },
-        )
-        assert_completed(res2, "echo client after invalid SYN")
-        reopen_syn_result = reopen_syn_capture.communicate(timeout=10)
-        assert_completed(reopen_syn_result, "reopen SYN capture")
-        reopen_syn = parse_guest_json(reopen_syn_result.stdout, "reopen SYN capture stdout")
-        if reopen_syn["flags"] & 0x02 == 0:
-            pytest.fail(f"expected reopen opener to be a SYN: {reopen_syn!r}")
-
-        previous_seq = (initial_syn["seq"] + 1 + len("msg1")) & 0xFFFFFFFF
-        if sequence_distance(reopen_syn["seq"], previous_seq) < reopen_guard_bytes:
-            pytest.fail(
-                f"reopen SYN sequence did not honor guard: initial={initial_syn!r} "
-                f"reopen={reopen_syn!r} previous_seq={previous_seq}"
-            )
-        data = parse_guest_json(res2.stdout, "echo client")
-        if data.get("echoed") != ["msg2"]:
-            pytest.fail(f"failed to recover after invalid SYN: {data.get('echoed')!r}")
-    finally:
-        invalid_probe.cleanup(vm)
-
-
-def test_replacement_quarantine_drops_delayed_old_generation_packet(phantun_module, vm):
-    load_fast_liveness_module(phantun_module)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    captured_packet = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-            "payload": "msg1",
-            "timeout_sec": 10,
-        },
-    )
-    rst_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst",
-                "comment": "quarantine_rst",
-            }
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-            # 4s sleep below for quarantine expiration requires higher socket timeout
-            "timeout_sec": 20,
-        },
-    )
-
-    try:
-        client_result_1 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(client_result_1, "client send 1")
-
-        captured_result = captured_packet.communicate(timeout=10)
-        assert_completed(captured_result, "capture old generation packet")
-        captured_data = parse_guest_json(captured_result.stdout, "captured old packet")
-        baseline_rst = rst_probe.packets(vm, "quarantine_rst")
-
-        vm.run(["ip", "netns", "exec", NS_B, "nft", "add", "table", "inet", "filter"])
-        vm.run(
-            [
-                "ip",
-                "netns",
-                "exec",
-                NS_B,
-                "nft",
-                "add",
-                "chain",
-                "inet",
-                "filter",
-                "output",
-                "{ type filter hook output priority 10; policy accept; }",
-            ]
-        )
-        vm.run(
-            [
-                "ip",
-                "netns",
-                "exec",
-                NS_B,
-                "nft",
-                "add",
-                "rule",
-                "inet",
-                "filter",
-                "output",
-                f"ip daddr {NS_ADDR_A} drop",
-            ]
-        )
-        time.sleep(4)
-        vm.run(["ip", "netns", "exec", NS_B, "nft", "delete", "table", "inet", "filter"])
-
-        client_result_2 = spawn_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg2"],
-            },
-        )
-        time.sleep(0.3)
-        stale_packet = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "seq": captured_data["seq"],
-                "ack": captured_data["ack"],
-                "flags": "ack",
-                "payload": captured_data["payload"],
-            },
-        )
-        assert_completed(stale_packet, "inject stale packet")
-        client_result_2 = client_result_2.communicate(timeout=15)
-        assert_completed(client_result_2, "client send 2")
-        client_data = parse_guest_json(client_result_2.stdout, "client send 2 stdout")
-        if client_data.get("echoed") != ["msg2"]:
-            pytest.fail(f"stale packet escaped quarantine and confused the client: {client_data!r}")
-
-        server_result = server.communicate(timeout=15)
-        assert_completed(server_result, "server")
-        server_data = parse_guest_json(server_result.stdout, "server stdout")
-        if received_messages(server_data) != ["msg1", "msg2"]:
-            pytest.fail(f"stale packet escaped quarantine and reached UDP delivery: {received_messages(server_data)!r}")
-        if rst_probe.packets(vm, "quarantine_rst") != baseline_rst:
-            pytest.fail("stale old-generation packet should be dropped without emitting RST")
-    finally:
-        rst_probe.cleanup(vm)
-        vm.run(
-            ["ip", "netns", "exec", NS_B, "nft", "delete", "table", "inet", "filter"],
-            check=False,
-        )
-        cleanup_netns_topology(vm)
-
-
-def test_replacement_quarantine_drops_half_space_old_generation_packet(phantun_module, vm):
-    phantun_module.load(
-        managed_netns="all",
-        managed_local_ports=MANAGED_LOCAL_PORTS,
-        keepalive_interval_sec=30,
-        keepalive_misses=2,
-        handshake_retries=20,
-    )
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    captured_packet = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-            "payload": "msg1",
-            "timeout_sec": 10,
-        },
-    )
-    rst_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst",
-                "comment": "half_space_quarantine_rst",
-            }
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 1,
-            "timeout_sec": 15,
-        },
-    )
-    synack_drop_probe = None
-
-    try:
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(client_result, "client send initial packet")
-
-        captured_result = captured_packet.communicate(timeout=10)
-        assert_completed(captured_result, "capture old generation packet")
-        captured_data = parse_guest_json(captured_result.stdout, "captured old packet")
-        server_result = server.communicate(timeout=15)
-        assert_completed(server_result, "server")
-        server_data = parse_guest_json(server_result.stdout, "server stdout")
-        if received_messages(server_data) != ["msg1"]:
-            pytest.fail(f"initial packet did not reach UDP server: {received_messages(server_data)!r}")
-
-        high_seq_1 = (captured_data["seq"] + 0x70000000) & 0xFFFFFFFF
-        high_seq_2 = (high_seq_1 + 0x70000000) & 0xFFFFFFFF
-        for label, seq, payload in (
-            ("advance old generation seq window 1", high_seq_1, "jump1"),
-            ("advance old generation seq window 2", high_seq_2, "jump2"),
-        ):
-            advanced = run_netns_scenario(
-                vm,
-                NS_A,
-                "send_tcp_packet",
-                {
-                    "bind_addr": NS_ADDR_A,
-                    "bind_port": src_port,
-                    "target_addr": NS_ADDR_B,
-                    "target_port": dst_port,
-                    "seq": seq,
-                    "ack": captured_data["ack"],
-                    "flags": "ack",
-                    "payload": payload,
-                },
-            )
-            assert_completed(advanced, label)
-        time.sleep(0.2)
-
-        synack_drop_probe = make_netns_ingress_flag_drop_probe(
-            vm,
-            NS_A,
-            VETH_A,
-            [
-                {
-                    "src_addr": NS_ADDR_B,
-                    "dst_addr": NS_ADDR_A,
-                    "src_port": dst_port,
-                    "dst_port": src_port,
-                    "flags_expr": "syn | ack",
-                    "comment": "half_space_quarantine_synack",
-                }
-            ],
-        )
-
-        baseline_stats = read_module_stats(vm)
-        baseline_rst = rst_probe.packets(vm, "half_space_quarantine_rst")
-        replacement_syn = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "seq": 4095 * 17,
-                "ack": 0,
-                "flags": "syn",
-            },
-        )
-        assert_completed(replacement_syn, "inject replacement SYN")
-
-        deadline = time.time() + 5
-        replacement_stats = baseline_stats
-        while time.time() < deadline:
-            replacement_stats = read_module_stats(vm)
-            if replacement_stats["replacements_accepted"] > baseline_stats["replacements_accepted"]:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail(f"expected replacement SYN to be accepted, got {replacement_stats!r}")
-
-        quarantine_baseline = replacement_stats["replacement_quarantine_dropped"]
-        stale_packet = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "seq": high_seq_2,
-                "ack": captured_data["ack"],
-                "flags": "ack",
-                "payload": "stale",
-            },
-        )
-        assert_completed(stale_packet, "inject stale high-sequence packet")
-
-        deadline = time.time() + 5
-        final_stats = replacement_stats
-        while time.time() < deadline:
-            final_stats = read_module_stats(vm)
-            if final_stats["replacement_quarantine_dropped"] > quarantine_baseline:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail(f"expected stale high-sequence packet to hit quarantine, got {final_stats!r}")
-
-        if rst_probe.packets(vm, "half_space_quarantine_rst") != baseline_rst:
-            pytest.fail("stale high-sequence old-generation packet should not emit RST")
-    finally:
-        rst_probe.cleanup(vm)
-        if synack_drop_probe is not None:
-            synack_drop_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+def test_replacement_quarantine_drops_delayed_old_generation_packet(raw_link, vm):
+    app, peer = raw_link(replacement_quarantine_ms=60000)
+    peer.open(OLD_ISN)
+    peer.send_data("old")
+    app.expect("old")
+    peer.expect("ack", ack=peer.seq)
+    delayed = peer.build("ack", "old", seq=OLD_ISN + 1)
+
+    peer.half_open(NEW_ISN)
+    peer.transmit([delayed])
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, replacements_accepted=1, replacement_quarantine_dropped=1)
+
+    peer.send_data("new")
+    app.expect("new")
+    peer.expect("ack", ack=peer.seq)
+    peer.transmit([delayed])
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, replacement_quarantine_dropped=2, flows_established=2, flows_current=1, rst_sent=0)
+
+
+def test_replacement_quarantine_drops_half_space_old_generation_packet(raw_link, vm):
+    app, peer = raw_link(replacement_quarantine_ms=60000)
+    peer.open(OLD_ISN)
+    # Two hops take the old generation more than half the sequence space past its
+    # start, where a single signed comparison would call it older than that.
+    for payload in ("jump1", "jump2"):
+        peer.seq += 0x70000000
+        peer.send_data(payload)
+        app.expect(payload)
+        peer.expect("ack", ack=peer.seq)
+    delayed = peer.build("ack", "jump2", seq=peer.seq - len("jump2"))
+
+    peer.half_open(NEW_ISN)
+    peer.transmit([delayed])
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, replacements_accepted=1, replacement_quarantine_dropped=1, rst_sent=0)
 
 
 def test_retired_record_cache_evicts_under_tuple_churn(phantun_module, vm):
@@ -1703,7 +639,6 @@ def test_retired_record_cache_evicts_under_tuple_churn(phantun_module, vm):
             },
             check=False,
         )
-        time.sleep(3.0)
 
         server = spawn_netns_scenario(
             vm,
@@ -1760,126 +695,23 @@ def test_retired_record_cache_evicts_under_tuple_churn(phantun_module, vm):
         cleanup_netns_topology(vm)
 
 
-@pytest.mark.parametrize("useful_seq, delayed_seq", [(8190, 4095), (4095, 8190)])
-def test_reordered_half_open_syn_allows_useful_retry(phantun_module, vm, useful_seq, delayed_seq):
-    phantun_module.load(
-        managed_netns="all",
-        managed_local_ports=MANAGED_LOCAL_PORTS,
-        handshake_timeout_ms=1000,
-        handshake_retries=120,
-        replacement_quarantine_ms=60000,
-    )
-    ensure_netns_topology(vm)
-    require_nft_or_skip(vm)
-    src_port, dst_port = PORTS_A[0], PORTS_B[0]
-    # Capture replies at their sender, then lose them on-path before the raw
-    # peer's namespace can answer with an unrelated unknown-tuple RST.
-    drop = make_netns_ingress_flag_drop_probe(
-        vm,
-        NS_A,
-        VETH_A,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "src_port": dst_port,
-                "dst_addr": NS_ADDR_A,
-                "dst_port": src_port,
-                "flags_expr": flags,
-                "comment": f"raw_peer_{index}",
-            }
-            for index, flags in enumerate(("syn | ack", "ack", "rst", "rst | ack"))
-        ],
-    )
-    packet = {
-        "bind_addr": NS_ADDR_A,
-        "bind_port": src_port,
-        "target_addr": NS_ADDR_B,
-        "target_port": dst_port,
-    }
+@pytest.mark.parametrize("useful_isn, delayed_isn", [(8190, 4095), (4095, 8190)])
+def test_reordered_half_open_syn_allows_useful_retry(raw_link, vm, useful_isn, delayed_isn):
+    app, peer = raw_link(replacement_quarantine_ms=60000)
+    peer.half_open(useful_isn)
+    # A delayed different opener cannot infer that the useful one is old. Strict
+    # rejection removes this half-open, allowing a useful retry.
+    peer.send("syn", seq=delayed_isn)
+    peer.expect("rst|ack")
+    peer.expect_silence()
+    assert_module_stats(vm, flows_current=0)
 
-    def capture_reply(flags, **fields):
-        return spawn_netns_scenario(
-            vm,
-            NS_B,
-            "capture_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "target_addr": NS_ADDR_A,
-                "target_port": src_port,
-                "payload": "",
-                "flags": flags,
-                "timeout_sec": 15,
-                "include_outgoing": True,
-                **fields,
-            },
-        )
-
-    def inject(**fields):
-        result = run_netns_scenario(vm, NS_A, "send_tcp_packet", {**packet, **fields})
-        assert_completed(result, "reordered opener packet")
-
-    def finish_capture(capture):
-        result = capture.communicate(timeout=20)
-        assert_completed(result, "reordered opener reply capture")
-        return parse_guest_json(result.stdout, "reordered opener reply")
-
-    receiver = None
-    captures = []
-    baseline = read_module_stats(vm)
-    try:
-        capture = capture_reply("syn|ack", ack=useful_seq + 1)
-        captures.append(capture)
-        inject(flags="syn", seq=useful_seq)
-        finish_capture(capture)
-
-        # A delayed different opener cannot infer that the useful one is old.
-        # Strict rejection removes this half-open, allowing a useful retry.
-        capture = capture_reply("rst|ack")
-        captures.append(capture)
-        inject(flags="syn", seq=delayed_seq)
-        finish_capture(capture)
-        wait_for_flows_current(vm, baseline["flows_current"])
-
-        capture = capture_reply("syn|ack", ack=useful_seq + 1)
-        captures.append(capture)
-        inject(flags="syn", seq=useful_seq)
-        current = finish_capture(capture)
-
-        # Current-opener duplicates still answer the same responder generation.
-        capture = capture_reply("syn|ack", ack=useful_seq + 1)
-        captures.append(capture)
-        inject(flags="syn", seq=useful_seq)
-        assert finish_capture(capture)["seq"] == current["seq"]
-
-        receiver = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "recv_until_timeout",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "count": 1,
-                "timeout_sec": 30,
-            },
-        )
-        inject(
-            flags="ack|psh",
-            seq=useful_seq + 1,
-            ack=(current["seq"] + 1) & 0xFFFFFFFF,
-            payload="recovered",
-        )
-        result = receiver.communicate(timeout=35)
-        assert_completed(result, "reordered opener UDP receiver")
-        assert received_messages(parse_guest_json(result.stdout, "reordered opener UDP")) == ["recovered"]
-        completed = read_module_stats(vm)
-        assert completed["flows_established"] == baseline["flows_established"] + 1
-        assert completed["replacement_quarantine_dropped"] == baseline["replacement_quarantine_dropped"]
-    finally:
-        for capture in captures:
-            if capture.proc.poll() is None:
-                capture.terminate()
-        if receiver is not None and receiver.proc.poll() is None:
-            receiver.terminate()
-        drop.cleanup(vm)
-        cleanup_netns_topology(vm)
+    synack = peer.half_open(useful_isn)
+    # Duplicates of the current opener still answer for the same responder.
+    peer.send("syn", seq=useful_isn)
+    peer.expect("syn|ack", seq=synack.seq, ack=useful_isn + 1)
+    peer.send_data("recovered", flags="ack|psh")
+    app.expect("recovered")
+    peer.expect("ack", ack=peer.seq)
+    peer.expect_silence()
+    assert_module_stats(vm, flows_created=2, flows_established=1, replacement_quarantine_dropped=0)
