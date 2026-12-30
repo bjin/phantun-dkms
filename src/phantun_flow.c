@@ -429,7 +429,7 @@ static void pht_flow_queue_finalize(struct pht_flow *flow) {
     spin_unlock_bh(&table->finalize_lock);
 
     if (queue)
-        queue_work(system_wq, &table->finalize_work);
+        schedule_work(&table->finalize_work);
 }
 
 /* Runs only from process context (GC, destroy, or finalize_work). */

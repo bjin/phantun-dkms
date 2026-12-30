@@ -343,16 +343,10 @@ KERNEL_PROBLEM = re.compile(
     r"|page allocation failure|unregister_netdevice: waiting|hw csum failure|Dead loop on virtual device"
     r"|\[phantun\]"
 )
-# Reported by test_kernel_reports_no_deprecated_interfaces instead of by every test.
-DEPRECATED_INTERFACE = re.compile(r"\[phantun\].*deprecated")
 
 
 def kernel_problems(lines):
-    return [
-        line
-        for line in lines
-        if KERNEL_PROBLEM.search(line) and not line.startswith("phantun: ") and not DEPRECATED_INTERFACE.search(line)
-    ]
+    return [line for line in lines if KERNEL_PROBLEM.search(line) and not line.startswith("phantun: ")]
 
 
 @pytest.fixture(autouse=True)
