@@ -425,7 +425,7 @@ def test_established_bare_syn_replacement(module_link, vm):
 
 
 def test_replacement_protect_suppresses_initiator_bare_syn_then_expires(raw_link, vm):
-    protect_ms = 2000
+    protect_ms = 5000
     app, peer = raw_link(replacement_protect_ms=protect_ms)
     app.send("opening")
     syn = peer.expect("syn")
@@ -442,7 +442,7 @@ def test_replacement_protect_suppresses_initiator_bare_syn_then_expires(raw_link
 
     # Repeat the SYN past the deadline. If a suppressed SYN extended the window,
     # none of these would ever be accepted.
-    peer.transmit([peer.build("syn", seq=NEW_ISN)] * 55, delay=0.05)
+    peer.transmit([peer.build("syn", seq=NEW_ISN)] * 27, delay=0.2)
     accepted = peer.expect("syn|ack", ack=NEW_ISN + 1)
     protected_for = accepted.time - final_ack.time
     # The deadline is counted in jiffies, at least 100 per second.
@@ -454,6 +454,11 @@ def test_duplicate_synack_is_acknowledged_without_rewinding_sequence(raw_link, v
     app, peer = raw_link()
     app.send("first")
     syn = peer.accept(OLD_ISN, final_payload="first")
+    # The duplicates are older than data in both directions, so only the stored
+    # ISNs identify them as this generation's.
+    peer.send_data("reply")
+    app.expect("reply")
+    peer.drop_pure_acks()
     for _ in range(5):
         peer.send("syn|ack", seq=OLD_ISN, ack=syn.seq + 1)
         peer.expect("ack", seq=peer.ack, ack=peer.seq)
@@ -466,6 +471,11 @@ def test_duplicate_synack_is_acknowledged_without_rewinding_sequence(raw_link, v
 def test_duplicate_syn_is_answered_without_replacing_the_flow(raw_link, vm):
     app, peer = raw_link()
     synack = peer.open(OLD_ISN)
+    peer.send_data("request")
+    app.expect("request")
+    app.send("reply")
+    peer.drop_pure_acks()
+    peer.expect("ack", "reply")
     peer.send("syn", seq=OLD_ISN)
     peer.expect("syn|ack", seq=synack.seq, ack=OLD_ISN + 1)
     peer.expect_silence()

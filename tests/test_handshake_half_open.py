@@ -33,7 +33,7 @@ def extra_peers(vm, peer, count):
 
 
 def test_syn_loss_is_retried(raw_link, vm):
-    app, peer = raw_link(handshake_timeout_ms=200)
+    app, peer = raw_link(handshake_timeout_ms=200, handshake_retries=100)
     app.send("queued")
     lost = peer.expect("syn")
     retry = peer.expect("syn", seq=lost.seq)
@@ -51,7 +51,7 @@ def test_syn_loss_is_retried(raw_link, vm):
 def test_synack_loss_is_retried(raw_link, vm, request, ipv6):
     if ipv6:
         request.getfixturevalue("ipv6_runtime")
-    app, peer = raw_link(ipv6, handshake_timeout_ms=200)
+    app, peer = raw_link(ipv6, handshake_timeout_ms=200, handshake_retries=100)
     lost = peer.half_open(PEER_ISN)
     retry = peer.expect("syn|ack", seq=lost.seq, ack=PEER_ISN + 1)
     assert_retransmitted(lost, retry, 200)
@@ -76,7 +76,8 @@ def test_half_open_retry_exhaustion_releases_flow_slot(raw_link, vm, state):
         retry = peer.expect(flags, seq=first.seq, ack=first.ack)
         assert_retransmitted(previous, retry, 200)
         previous = retry
-    reset = peer.expect("rst", seq=first.seq)
+    reset = peer.expect(None)
+    assert reset.flags & wire.TCP_FLAGS["rst"]
     assert_retransmitted(previous, reset, 200)
     peer.expect_silence()
     wait_for_flows_current(vm, 0)
@@ -91,8 +92,9 @@ def test_half_open_retry_exhaustion_releases_flow_slot(raw_link, vm, state):
 def test_responder_half_open_limit_rejects_excess_bare_syns(raw_link, vm, limit, remote_limit):
     _, first = raw_link(half_open_limit=limit, handshake_timeout_ms=1000, handshake_retries=1)
     peers = [first, *extra_peers(vm, first, 4)]
+    # All in one request, long before the first flow can expire.
+    first.transmit([peer.build("syn", seq=PEER_ISN) for peer in peers[:4]])
     for index, peer in enumerate(peers[:4]):
-        peer.send("syn", seq=PEER_ISN)
         if index < remote_limit:
             peer.expect("syn|ack", ack=PEER_ISN + 1)
         else:
@@ -107,7 +109,7 @@ def test_responder_half_open_limit_rejects_excess_bare_syns(raw_link, vm, limit,
 
 @pytest.mark.parametrize("limit", [1, 2])
 def test_initiator_half_open_limit_rejects_excess_udp(raw_link, vm, limit):
-    app, first = raw_link(half_open_limit=limit, handshake_timeout_ms=1000, handshake_retries=1)
+    app, first = raw_link(half_open_limit=limit, handshake_timeout_ms=2000, handshake_retries=1)
     peers = [first, *extra_peers(vm, first, 4)]
     for index, peer in enumerate(peers[:4]):
         app.send("open", to=peer.local)

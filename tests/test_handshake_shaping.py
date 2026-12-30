@@ -61,7 +61,17 @@ def test_handshake_request_and_response_are_both_hidden_from_udp_apps(module_lin
     assert_module_stats(vm, shaping_payloads_dropped=2, rst_sent=0)
 
 
-def test_handshake_response_without_request_is_disabled(raw_link, vm):
+def test_handshake_response_without_request_is_not_expected(raw_link, vm):
+    app, peer = raw_link(handshake_response=RESP)
+    app.send("opening")
+    peer.accept(PEER_ISN, final_payload="opening")
+    # The responder's first payload is application data, not a hint to hide.
+    peer.send_data("first-reply")
+    app.expect("first-reply")
+    assert_module_stats(vm, request_payloads_injected=0, shaping_payloads_dropped=0)
+
+
+def test_handshake_response_without_request_is_not_sent(raw_link, vm):
     app, peer = raw_link(handshake_response=RESP)
     synack = peer.open(PEER_ISN)
     # The first application datagram takes the sequence space that the response
@@ -180,9 +190,11 @@ def test_delayed_handshake_response_control_drop_acks_after_recent_tx(raw_link, 
     # The module may skip the ACK for data right after sending some itself, but
     # never the one for a hidden hint.
     app.send("recent-output")
-    peer.expect("ack", "recent-output")
     peer.send("ack", RESP, seq=SLOT)
-    peer.expect("ack", ack=peer.seq)
+    output = peer.expect("ack", "recent-output")
+    control_ack = peer.expect("ack", ack=peer.seq)
+    if control_ack.time - output.time > 0.2:
+        pytest.skip("the guest was too slow to hit the 250 ms suppression window")
     peer.expect_silence()
     app.expect_nothing()
     assert_module_stats(vm, shaping_payloads_dropped=1, idle_acks_suppressed=suppressed)

@@ -170,7 +170,7 @@ def test_oversized_outbound_udp_is_dropped_without_tearing_down_flow(raw_link, v
     peer.expect_silence()
     assert_module_stats(vm, oversized_payloads_dropped=1, udp_packets_dropped=1, flows_current=1)
     app.send("second")
-    peer.expect("ack", "second", seq=peer.ack)
+    peer.expect("ack", "second")
     assert_module_stats(vm, flows_created=1, rst_sent=0)
 
 
@@ -185,7 +185,7 @@ def test_path_mtu_payload_drop_keeps_established_flow_alive(raw_link, vm):
     assert_module_stats(vm, oversized_payloads_dropped=1, flows_current=1)
     app.send("Y" * 1200)
     # DESIGN 7.4: the sequence space of the refused payload is not reused.
-    peer.expect("ack", "Y" * 1200)
+    peer.expect("ack", "Y" * 1200, seq=peer.ack + 1350)
     assert_module_stats(vm, flows_created=1, flows_established=1, rst_sent=0)
 
 

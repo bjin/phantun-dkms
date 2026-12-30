@@ -68,6 +68,14 @@ def test_unsupported_final_ack_flags_are_rejected_with_rstack(raw_link, vm, flag
     assert_module_stats(vm, flows_created=1, flows_established=0, flows_current=0)
 
 
+def test_rst_removes_half_open_responder_silently(raw_link, vm):
+    _, peer = raw_link()
+    peer.half_open(PEER_ISN)
+    peer.send("rst|ack")
+    peer.expect_silence()
+    assert_module_stats(vm, flows_created=1, flows_current=0, rst_sent=0)
+
+
 @pytest.mark.parametrize("flags", ["psh", "ack|fin", "ack|urg"])
 def test_established_payload_with_invalid_flags_tears_down_flow(raw_link, vm, flags):
     app, peer = raw_link()

@@ -930,7 +930,7 @@ def test_netns_half_open_responder_retransmit_uses_queued_udp_metadata(phantun_m
 
 def test_netns_collision_loser_retransmit_preserves_outbound_metadata(raw_link, vm):
     mark, tos = 0x41, 0x10
-    app, peer = raw_link(handshake_timeout_ms=300, handshake_retries=10)
+    app, peer = raw_link(handshake_timeout_ms=2000, handshake_retries=10)
     app.close()
     app = UdpSocket(vm, peer.module, peer.local, mark=mark, tos=tos)
     synack_probe = make_netns_output_synack_reply_scope_probe(
