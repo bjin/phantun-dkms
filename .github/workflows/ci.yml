@@ -42,6 +42,7 @@ jobs:
   test:
     name: Test Kernel ${{ matrix.kernel }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs:
       - build
     strategy:
