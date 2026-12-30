@@ -521,7 +521,9 @@ deadline. Accepted inbound packets, including pure ACKs/keepalives, refresh
 activity alongside the inbound-liveness clock. Local queue admission and
 successful payload/immediate-control sends can also refresh activity, but
 periodic keepalive attempts do not. Healthy control traffic can thus sustain an
-application-idle generation indefinitely. A DEAD tombstone is collected using
+application-idle generation indefinitely. GC performs the check, so a flow can
+outlive the timeout by one GC period: with the default 30-second keepalive
+interval by up to 15 seconds, and never by more than about 30. A DEAD tombstone is collected using
 its retained activity timestamp, without granting a new timeout at retirement.
 If terminal removal cannot allocate retired sequence metadata, the hashed DEAD
 tombstone preserves the reopen sequence identity and still counts toward hash

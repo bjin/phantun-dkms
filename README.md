@@ -326,7 +326,9 @@ time or last application payload. Accepted inbound packets, including pure ACKs
 and keepalives, refresh that clock; local queue admission and successful
 payload/immediate-control sends can also refresh it. Periodic keepalive attempts
 do not. A healthy application-idle flow can therefore remain established
-indefinitely while keepalives arrive often enough. DEAD tombstones receive no
+indefinitely while keepalives arrive often enough. The timeout is checked every
+half `keepalive_interval_sec`, at most every 30 seconds, so a flow can expire
+that much later than configured. DEAD tombstones receive no
 new activity and are collected against their retained activity timestamp.
 
 ### Shaping payload formats

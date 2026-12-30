@@ -36,6 +36,7 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
+    wait_for_flows_current,
     wait_for_stat_greater,
     write_guest_text,
 )
@@ -238,6 +239,29 @@ def test_liveness_reinitiates_flow_with_queued_packet(phantun_module, vm):
         cleanup_netns_topology(vm)
 
 
+def test_hard_idle_expires_silently_and_reopens(raw_link, vm):
+    # The collector runs every 2s here, long before a keepalive or a liveness timeout.
+    app, peer = raw_link(hard_idle_timeout_sec=1, keepalive_interval_sec=4)
+    peer.open(4095)
+    wait_for_flows_current(vm, 0)
+    peer.expect_silence()
+    assert_module_stats(vm, flows_created=1, established_liveness_timeouts=0, rst_sent=0)
+    app.send("reopened")
+    peer.accept(8190, final_payload="reopened")
+    assert_module_stats(vm, flows_created=2, flows_current=1)
+
+
+def test_keepalive_attempts_do_not_postpone_hard_idle(raw_link, vm):
+    # Liveness would take 100s, so only hard idle can end the flow in time.
+    _, peer = raw_link(hard_idle_timeout_sec=3, keepalive_interval_sec=1, keepalive_misses=100)
+    peer.open(4095)
+    wait_for_flows_current(vm, 0, timeout=20)
+    peer.expect("ack")
+    peer.drop_pure_acks()
+    peer.expect_silence()
+    assert_module_stats(vm, established_liveness_timeouts=0, rst_sent=0)
+
+
 def test_recent_payload_output_suppresses_idle_ack(raw_link, vm):
     window_sec = 0.25
     app, peer = raw_link()
@@ -344,7 +368,8 @@ def _healthy_idle_survives(phantun_module, vm, ipv6, misses, phase, shaping):
         phantun_module,
         keepalive_interval_sec=1,
         keepalive_misses=misses,
-        hard_idle_timeout_sec=60,
+        # Shorter than the idle phase below: only the peer's keepalives refresh it.
+        hard_idle_timeout_sec=4,
         **({"handshake_request": REQ, "handshake_response": RESP} if shaping else {}),
     )
     ensure_netns_topology(vm, with_ipv6=ipv6, namespace_delay_sec=phase)
