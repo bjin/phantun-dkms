@@ -13,6 +13,7 @@ from helpers import (
     PORTS_A,
     PORTS_B,
     assert_completed,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_topology,
     load_managed_module,
@@ -26,6 +27,7 @@ from helpers import (
     run_netns_scenario,
     spawn_netns_scenario,
     wait_for_guest_file,
+    wait_for_stat,
 )
 
 ROUTER_NS = "pht-r"
@@ -573,3 +575,27 @@ def test_forwarded_fake_tcp_is_not_owned_in_prerouting(phantun_module, vm):
         router_pre.cleanup(vm)
         router_synack.cleanup(vm)
         cleanup_forwarding_topology(vm)
+
+
+def test_forwarded_raw_udp_to_managed_port_is_not_dropped(phantun_module, vm):
+    phantun_module.load(managed_netns="all", managed_local_ports=str(PORTS_B[0]))
+    ensure_forwarding_topology(vm)
+    match = match_tuple("udp", FWD_ADDR_A, 6000, FWD_ADDR_B, PORTS_B[0])
+    arrived = make_nft_probe(vm, NS_B, "ingress", [("arrived", match, "accept")], device=VETH_B_R)
+    sender = run_netns_scenario(
+        vm,
+        NS_A,
+        "send_many",
+        {
+            "bind_addr": FWD_ADDR_A,
+            "bind_port": 6000,
+            "target_addr": FWD_ADDR_B,
+            "target_port": PORTS_B[0],
+            "payloads": ["forwarded"],
+        },
+    )
+    assert_completed(sender, "forwarded raw UDP sender")
+    # The router passes the datagram on. Only its destination owns the port.
+    arrived.wait_for(vm, "arrived")
+    wait_for_stat(vm, "udp_raw_inbound_dropped", ">=", 1)
+    assert_module_stats(vm, udp_raw_inbound_dropped=1, flows_created=0)

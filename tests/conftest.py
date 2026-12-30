@@ -458,8 +458,9 @@ class PhantunModule:
         self.vm.run(["dkms", "remove", self.dkms_name, "--all"], check=False)
 
     def load(self, **kwargs):
+        """Reload the module. A parameter that is None is left at its default."""
         self.unload()
-        opts = [f"{k}={v}" for k, v in kwargs.items()]
+        opts = [f"{k}={v}" for k, v in kwargs.items() if v is not None]
         opts_str = " ".join(opts)
 
         if opts_str:

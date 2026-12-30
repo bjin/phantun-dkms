@@ -5,6 +5,7 @@ import uuid
 
 import pytest
 
+from endpoints import RawPeer
 from helpers import (
     MANAGED_LOCAL_PORTS,
     NS6_ADDR_A,
@@ -21,6 +22,7 @@ from helpers import (
     assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_topology,
+    load_managed_module,
     make_netns_output_probe,
     parse_guest_json,
     probe_comment,
@@ -28,6 +30,7 @@ from helpers import (
     read_module_stats,
     require_nft_or_skip,
     run_guest_scenario,
+    run_in_netns,
     run_netns_scenario,
     run_ping_pong,
     spawn_guest_scenario,
@@ -127,24 +130,59 @@ def test_ipv6_managed_remote_peers_bracketed_peer(phantun_module, vm):
         phantun_module.unload()
 
 
-@pytest.mark.parametrize("local_port", [PORTS_A[0], PORTS_A[1]], ids=["local-match", "local-miss"])
-@pytest.mark.parametrize(
-    "remote_peer, remote_match",
-    [
-        pytest.param(f"{NS_ADDR_B}:{RAW_PEER_PORT}", True, id="peer-match"),
-        pytest.param(f"10.200.1.2:{RAW_PEER_PORT}", False, id="peer-address-miss"),
-        pytest.param(f"{NS_ADDR_B}:{RAW_PEER_PORT + 1}", False, id="peer-port-miss"),
-    ],
-)
-def test_intersection_mode_requires_local_and_remote_match(raw_link, vm, local_port, remote_peer, remote_match):
+INTERSECTION_CASES = [
+    pytest.param(PORTS_A[0], f"{NS_ADDR_B}:{RAW_PEER_PORT}", True, id="both-match"),
+    pytest.param(PORTS_A[1], f"{NS_ADDR_B}:{RAW_PEER_PORT}", False, id="local-port-miss"),
+    pytest.param(PORTS_A[0], f"10.200.1.2:{RAW_PEER_PORT}", False, id="peer-address-miss"),
+    pytest.param(PORTS_A[0], f"{NS_ADDR_B}:{RAW_PEER_PORT + 1}", False, id="peer-port-miss"),
+]
+
+
+@pytest.mark.parametrize("local_port, remote_peer, owned", INTERSECTION_CASES)
+def test_intersection_mode_requires_local_and_remote_match(raw_link, vm, local_port, remote_peer, owned):
     app, peer = raw_link(managed_local_ports=local_port, managed_remote_peers=remote_peer)
     app.send("outbound")
-    if local_port == PORTS_A[0] and remote_match:
+    if owned:
         peer.accept(4095, final_payload="outbound")
         assert_module_stats(vm, flows_created=1, flows_established=1)
     else:
         peer.expect_raw_udp("outbound")
         assert_module_stats(vm, flows_created=0, udp_packets_dropped=0)
+
+
+@pytest.mark.parametrize("local_port, remote_peer, owned", INTERSECTION_CASES)
+def test_intersection_mode_owns_inbound_only_on_a_full_match(raw_link, vm, local_port, remote_peer, owned):
+    _, peer = raw_link(managed_local_ports=local_port, managed_remote_peers=remote_peer)
+    if owned:
+        peer.open(4095)
+        assert_module_stats(vm, flows_created=1, flows_established=1)
+    else:
+        # The SYN reaches the kernel's TCP stack, where nothing listens.
+        peer.send("syn", seq=4095)
+        peer.expect("rst|ack")
+        assert_module_stats(vm, flows_created=0, rst_sent=0, tcp_protocol_rejected=0)
+
+
+def test_peer_only_mode_accepts_the_peer_on_any_local_port(raw_link, vm):
+    _, peer = raw_link(managed_local_ports=None, managed_remote_peers=f"{NS_ADDR_B}:{RAW_PEER_PORT}")
+    module = peer.module._replace(port=7777)
+    RawPeer(vm, peer.local, module).open(4095)
+    assert_module_stats(vm, flows_created=1, flows_established=1)
+
+    # Another port of the same host is not the managed peer.
+    stranger = RawPeer(vm, peer.local._replace(port=RAW_PEER_PORT + 1), module)
+    stranger.send("syn", seq=4095)
+    stranger.expect("rst|ack")
+    assert_module_stats(vm, flows_created=1, rst_sent=0, tcp_protocol_rejected=0)
+
+
+def test_loopback_tcp_on_managed_port_reaches_the_kernel(phantun_module, vm):
+    load_managed_module(phantun_module)
+    ensure_netns_topology(vm)
+    port = PORTS_A[0]
+    spawn_netns_scenario(vm, NS_A, "hold_tcp_listener", {"bind_addr": "127.0.0.1", "bind_port": port})
+    run_in_netns(vm, NS_A, f"exec 3<>/dev/tcp/127.0.0.1/{port}")
+    assert_module_stats(vm, flows_created=0, rst_sent=0, tcp_protocol_rejected=0)
 
 
 @pytest.mark.parametrize(
