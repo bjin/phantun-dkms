@@ -88,6 +88,20 @@ def test_half_open_retry_exhaustion_releases_flow_slot(raw_link, vm, state):
     assert_module_stats(vm, half_open_rejected=0)
 
 
+def test_duplicate_syn_does_not_use_up_the_retry_budget(raw_link, vm):
+    retries = 2
+    _, peer = raw_link(handshake_timeout_ms=400, handshake_retries=retries)
+    first = peer.half_open(PEER_ISN)
+    peer.send("syn", seq=PEER_ISN)
+    # One answer to the duplicate, and still every timer retry.
+    for _ in range(1 + retries):
+        peer.expect("syn|ack", seq=first.seq, ack=PEER_ISN + 1)
+    reset = peer.expect(None)
+    assert reset.flags & wire.TCP_FLAGS["rst"]
+    assert reset.time - first.time >= (retries + 1) * 0.4 - 2 * JIFFY_SEC
+    assert_module_stats(vm, flows_created=1, handshake_retries_exhausted=1)
+
+
 @pytest.mark.parametrize("limit, remote_limit", [(1, 1), (2, 1), (4, 3)])
 def test_responder_half_open_limit_rejects_excess_bare_syns(raw_link, vm, limit, remote_limit):
     _, first = raw_link(half_open_limit=limit, handshake_timeout_ms=1000, handshake_retries=1)

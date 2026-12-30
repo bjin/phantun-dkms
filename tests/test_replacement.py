@@ -450,8 +450,8 @@ def test_replacement_protect_suppresses_initiator_bare_syn_then_expires(raw_link
     assert_module_stats(vm, replacements_accepted=1, rst_sent=0)
 
 
-def test_duplicate_synack_is_acknowledged_without_rewinding_sequence(raw_link, vm):
-    app, peer = raw_link()
+def test_duplicate_synack_is_acknowledged_without_rewinding_sequence(family_link, vm):
+    app, peer = family_link()
     app.send("first")
     syn = peer.accept(OLD_ISN, final_payload="first")
     # The duplicates are older than data in both directions, so only the stored
@@ -468,8 +468,8 @@ def test_duplicate_synack_is_acknowledged_without_rewinding_sequence(raw_link, v
     assert_module_stats(vm, flows_created=1, flows_current=1, rst_sent=0)
 
 
-def test_duplicate_syn_is_answered_without_replacing_the_flow(raw_link, vm):
-    app, peer = raw_link()
+def test_duplicate_syn_is_answered_without_replacing_the_flow(family_link, vm):
+    app, peer = family_link()
     synack = peer.open(OLD_ISN)
     peer.send_data("request")
     app.expect("request")
@@ -493,13 +493,13 @@ def test_established_syn_fin_is_not_accepted_as_replacement(raw_link, vm):
     assert_module_stats(vm, flows_current=0, flows_created=1, replacements_accepted=0)
 
 
-def test_reopen_after_invalid_syn_honors_sequence_guard(raw_link, vm):
+def test_reopen_after_invalid_syn_honors_sequence_guard(family_link, vm):
     # With the largest guard, half of all aligned ISNs are too close to the
     # previous generation. If the guard were ignored, ten openings would all
     # happen to pass once in a thousand runs.
     guard = (1 << 30) - 1
     rounds = 11
-    app, peer = raw_link(reopen_guard_bytes=guard)
+    app, peer = family_link(reopen_guard_bytes=guard)
     previous_seq = None
     for index in range(rounds):
         payload = f"generation-{index}"
@@ -517,8 +517,8 @@ def test_reopen_after_invalid_syn_honors_sequence_guard(raw_link, vm):
     assert_module_stats(vm, flows_established=rounds, replacements_accepted=0)
 
 
-def test_replacement_quarantine_drops_delayed_old_generation_packet(raw_link, vm):
-    app, peer = raw_link(replacement_quarantine_ms=60000)
+def test_replacement_quarantine_drops_delayed_old_generation_packet(family_link, vm):
+    app, peer = family_link(replacement_quarantine_ms=60000)
     peer.open(OLD_ISN)
     peer.send_data("old")
     app.expect("old")

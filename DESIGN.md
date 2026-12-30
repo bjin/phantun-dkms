@@ -467,6 +467,9 @@ Accepts:
 - `RST` → destroy flow
 - ordinary ACK-shaped packets (ACK required, PSH optional, no SYN/RST/FIN/URG) that do not complete the handshake → silently ignore; retain queue and retry/lifetime state
 
+A `SYN|ACK` with any other `ack`, with payload, or with an extra flag is a
+malformed control: send `RST|ACK` and destroy the flow, including its queued UDP.
+
 On valid `SYN|ACK`:
 
 - set `ack = responder_seq + 1`
@@ -544,7 +547,7 @@ Entered when a selector-matched inbound `SYN` arrives and no existing flow owns 
 
 Validation:
 
-- bare `SYN` only (`SYN` set, no `ACK`, no payload, no other control flags)
+- bare `SYN` only (`SYN` set, no `ACK`, no payload, no other control flags; `PSH` and `URG` count as such)
 - `seq % 4095 == 0`
 - tuple passes selector policy
 
@@ -644,8 +647,8 @@ If the peer stays silent, the timer retransmits the first `SYN` or `SYN|ACK`
 flags, `seq` and `ack`. Transmit metadata can differ, see 8.6. One interval after
 the last retry the flow is torn down, so an unanswered half-open lasts about
 `(handshake_retries + 1) * handshake_timeout_ms` unless something else ends it
-earlier. A `SYN|ACK` that answers a duplicate `SYN` is sent at once and does not
-wait for the timer.
+earlier. A `SYN|ACK` that answers a duplicate `SYN` is sent at once. It neither
+uses up a retry nor moves the timer.
 
 ### 7.4 Local I/O pressure
 

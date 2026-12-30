@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 from datetime import datetime
+from functools import partial
 
 import nixos
 from endpoints import Endpoint, RawPeer, UdpSocket
@@ -527,3 +528,12 @@ def raw_link(phantun_module, vm):
         return UdpSocket(vm, module, remote), RawPeer(vm, remote, module)
 
     return connect
+
+
+@pytest.fixture(params=["ipv4", "ipv6"])
+def family_link(raw_link, request):
+    """raw_link in each address family, for behavior that depends on packet parsing or flow lookup."""
+    ipv6 = request.param == "ipv6"
+    if ipv6:
+        request.getfixturevalue("ipv6_runtime")
+    return partial(raw_link, ipv6)

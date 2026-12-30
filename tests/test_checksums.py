@@ -284,8 +284,8 @@ def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module,
 
 
 @pytest.mark.parametrize("flags, payload", [("syn", ""), ("ack", "junk")], ids=["syn", "unknown-ack"])
-def test_bad_tcp_checksum_is_silently_dropped(raw_link, vm, flags, payload):
-    _, peer = raw_link()
+def test_bad_tcp_checksum_is_silently_dropped(family_link, vm, flags, payload):
+    _, peer = family_link()
     peer.send(flags, payload, seq=4095, corrupt_tcp_checksum=True)
     peer.expect_silence()
     assert_module_stats(vm, bad_checksum_dropped=1, flows_created=0, rst_sent=0, tcp_protocol_rejected=0)
