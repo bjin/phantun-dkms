@@ -1,7 +1,5 @@
 """Basic UDP <-> fake-TCP translation between namespaces."""
 
-import time
-
 import pytest
 
 from helpers import (
@@ -53,7 +51,6 @@ def test_netns_ping_pong_uses_tcp_output_only(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -141,7 +138,6 @@ def test_netns_echo_ten_packets(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -230,7 +226,6 @@ def test_netns_all_four_channels(phantun_module, vm):
     ]
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -301,7 +296,6 @@ def test_zero_length_udp_is_dropped_without_flow(phantun_module, vm):
     baseline_stats = read_module_stats(vm)
 
     try:
-        time.sleep(0.2)
         sender = run_netns_scenario(
             vm,
             NS_A,

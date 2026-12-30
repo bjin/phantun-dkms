@@ -184,7 +184,7 @@ def test_example(raw_link, vm):
 3. **Use the namespace helpers instead of hand-rolled shell**
    - `ensure_netns_topology(vm)` and `cleanup_netns_topology(vm)` create and tear down the standard `pht-a` / `pht-b` veth setup.
    - `run_netns_scenario(...)` is for synchronous guest actions.
-   - `spawn_netns_scenario(...)` is for long-running concurrent actors like servers, delayed senders, or capture helpers.
+   - `spawn_netns_scenario(...)` is for long-running concurrent actors like servers, delayed senders, or capture helpers. It returns once the scenario's socket can receive, so traffic can follow immediately. A new scenario announces that with `_ready()`; `_socket()` and `_tcp_listener()` already call it.
 
 4. **Prefer checked-in guest scenarios over inline Python**
    - Add reusable guest behavior to `tests/guest/scenarios.py` instead of embedding heredoc Python in tests.

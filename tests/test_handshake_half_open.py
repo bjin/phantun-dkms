@@ -33,9 +33,8 @@ from helpers import (
     run_netns_scenario,
     run_ping_pong,
     spawn_netns_scenario,
-    spawn_ready_recv_until_timeout,
     wait_for_stat_greater,
-    wait_for_guest_ready_file,
+    wait_for_guest_file,
 )
 
 
@@ -97,7 +96,6 @@ def test_syn_loss_is_retried(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client = spawn_netns_scenario(
             vm,
             NS_A,
@@ -181,7 +179,6 @@ def test_synack_loss_is_retried(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         baseline_synack = synack_probe.packets(vm, "sent_synack")
         client = spawn_netns_scenario(
             vm,
@@ -270,7 +267,6 @@ def test_ipv6_synack_loss_is_retried(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         baseline_synack = synack_probe.packets(vm, "sent_synack_v6")
         client = spawn_netns_scenario(
             vm,
@@ -675,7 +671,6 @@ def test_duplicate_outbound_udp_while_half_open_queues_only_one_skb(phantun_modu
     )
 
     try:
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -724,7 +719,6 @@ def test_cold_start_udp_gso_superframe_queues_only_first_segment(phantun_module,
     dst_port = PORTS_B[0]
     chunks = [c * 1000 for c in "ABCD"]
     sentinel = "after-handshake"
-    ready_file = f"/tmp/phantun-gso-half-open-{uuid.uuid4().hex}"
     first_received_file = f"/tmp/phantun-gso-first-received-{uuid.uuid4().hex}"
     # Hold the initiator in SYN_SENT: on veth the handshake can otherwise
     # complete inside the first segment's send, before the rest of the
@@ -754,13 +748,11 @@ def test_cold_start_udp_gso_superframe_queues_only_first_segment(phantun_module,
             "bind_port": dst_port,
             "count": 2,
             "timeout_sec": 20,
-            "ready_file": ready_file,
             "first_received_file": first_received_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         baseline_stats = read_module_stats(vm)
         gso = run_netns_scenario(
             vm,
@@ -793,7 +785,7 @@ def test_cold_start_udp_gso_superframe_queues_only_first_segment(phantun_module,
         synack_drop.cleanup(vm)
         # Barrier on the application itself: the flow counters advance before
         # the opening payload is reinjected, so they do not prove delivery.
-        wait_for_guest_ready_file(vm, first_received_file, timeout=10)
+        wait_for_guest_file(vm, first_received_file, timeout=10)
         after = run_netns_scenario(
             vm,
             NS_A,
@@ -849,9 +841,10 @@ def test_stale_half_open_traffic_preserves_queued_udp(phantun_module, vm, flags)
         ],
     )
     stop_file = f"/tmp/phantun-stale-half-open-stop-{uuid.uuid4().hex}"
-    receiver = spawn_ready_recv_until_timeout(
+    receiver = spawn_netns_scenario(
         vm,
         NS_B,
+        "recv_until_timeout",
         {
             "bind_addr": NS_ADDR_B,
             "bind_port": dst_port,

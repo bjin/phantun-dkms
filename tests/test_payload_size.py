@@ -1,7 +1,6 @@
 """Payload size limits, path MTU, and UDP GSO segmentation on established flows."""
 
 import time
-import uuid
 
 import pytest
 
@@ -31,9 +30,6 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    spawn_ready_capture,
-    spawn_ready_recv_until_timeout,
-    wait_for_guest_ready_file,
     wait_for_stat_greater,
 )
 
@@ -45,7 +41,6 @@ def test_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     chunks = [c * 1000 for c in "ABCD"]
-    ready_file = f"/tmp/phantun_gso_recv_{uuid.uuid4().hex}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -55,12 +50,10 @@ def test_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
             "bind_port": dst_port,
             "count": 5,
             "timeout_sec": 20,
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         warmup = run_netns_scenario(
             vm,
             NS_A,
@@ -119,7 +112,6 @@ def test_ipv6_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     chunks = [c * 1000 for c in "ABCD"]
-    ready_file = f"/tmp/phantun_v6_gso_recv_{uuid.uuid4().hex}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -129,12 +121,10 @@ def test_ipv6_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
             "bind_port": dst_port,
             "count": 5,
             "timeout_sec": 20,
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         warmup = run_netns_scenario(
             vm,
             NS_A,
@@ -206,7 +196,6 @@ def test_oversized_outbound_udp_is_dropped_without_tearing_down_flow(phantun_mod
     )
 
     try:
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -248,9 +237,10 @@ def test_path_mtu_payload_drop_keeps_established_flow_alive(phantun_module, vm):
 
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
-    receiver = spawn_ready_recv_until_timeout(
+    receiver = spawn_netns_scenario(
         vm,
         NS_B,
+        "recv_until_timeout",
         {
             "bind_addr": NS_ADDR_B,
             "bind_port": dst_port,
@@ -346,9 +336,10 @@ def test_oversized_established_payload_is_rejected_and_counted(phantun_module, v
     run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "3000"])
     run_in_netns(vm, NS_B, ["ip", "link", "set", VETH_B, "mtu", "3000"])
     oversize_payload = "X" * 2000
-    capture = spawn_ready_capture(
+    capture = spawn_netns_scenario(
         vm,
         NS_A,
+        "capture_tcp_packet",
         {
             "bind_addr": NS_ADDR_B,
             "bind_port": dst_port,
@@ -386,7 +377,6 @@ def test_oversized_established_payload_is_rejected_and_counted(phantun_module, v
     baseline_stats = read_module_stats(vm)
 
     try:
-        time.sleep(0.2)
         sender_result = run_netns_scenario(
             vm,
             NS_B,
@@ -465,9 +455,10 @@ def test_oversized_final_ack_payload_is_rejected_and_counted(phantun_module, vm)
     )
     run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "3000"])
     run_in_netns(vm, NS_B, ["ip", "link", "set", VETH_B, "mtu", "3000"])
-    synack_capture = spawn_ready_capture(
+    synack_capture = spawn_netns_scenario(
         vm,
         NS_A,
+        "capture_tcp_packet",
         {
             "bind_addr": NS_ADDR_B,
             "bind_port": dst_port,

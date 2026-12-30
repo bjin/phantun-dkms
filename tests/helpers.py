@@ -1,4 +1,6 @@
 import json
+import os
+import select
 import shlex
 import subprocess
 import time
@@ -67,6 +69,25 @@ MODULE_STAT_NAMES = (
 class GuestProcess:
     def __init__(self, proc):
         self.proc = proc
+
+    def wait_ready(self, timeout=30):
+        """Wait until the scenario has announced that its socket can receive.
+
+        Also returns if the scenario has exited; communicate() then tells why.
+        """
+        fd = self.proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        line = b""
+        while not line.endswith(b"\n"):
+            if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                pytest.fail(f"guest scenario was not ready within {timeout}s: {self.proc.args[-1]}")
+            # Byte by byte, because communicate() cannot see what a buffer holds.
+            byte = os.read(fd, 1)
+            if not byte:
+                return
+            line += byte
+        if line != b"ready\n":
+            pytest.fail(f"guest scenario printed {line!r} before it was ready")
 
     def communicate(self, timeout=None):
         stdout, stderr = self.proc.communicate(timeout=timeout)
@@ -155,8 +176,13 @@ def run_guest_scenario(vm, scenario, config, check=True, **kwargs):
     return vm.run(["python3", GUEST_SCENARIOS, scenario, json.dumps(config)], check=check, **kwargs)
 
 
-def spawn_guest_scenario(vm, scenario, config, **kwargs):
-    return spawn_guest_command(vm, ["python3", GUEST_SCENARIOS, scenario, json.dumps(config)], **kwargs)
+def spawn_guest_scenario(vm, scenario, config, namespace=None, **kwargs):
+    """Start a scenario in the background and return once its socket can receive."""
+    prefix = ["ip", "netns", "exec", namespace] if namespace else []
+    config = json.dumps({**config, "announce_ready": True})
+    process = spawn_guest_command(vm, [*prefix, "python3", GUEST_SCENARIOS, scenario, config], **kwargs)
+    process.wait_ready()
+    return process
 
 
 def run_netns_scenario(vm, namespace, scenario, config, check=True, **kwargs):
@@ -170,20 +196,7 @@ def run_netns_scenario(vm, namespace, scenario, config, check=True, **kwargs):
 
 
 def spawn_netns_scenario(vm, namespace, scenario, config, **kwargs):
-    return spawn_guest_command(
-        vm,
-        [
-            "ip",
-            "netns",
-            "exec",
-            namespace,
-            "python3",
-            GUEST_SCENARIOS,
-            scenario,
-            json.dumps(config),
-        ],
-        **kwargs,
-    )
+    return spawn_guest_scenario(vm, scenario, config, namespace, **kwargs)
 
 
 def wait_for_guest_condition(vm, cmd, timeout, description, interval=0.1):
@@ -195,49 +208,13 @@ def wait_for_guest_condition(vm, cmd, timeout, description, interval=0.1):
     pytest.fail(f"{description} was not observed within {timeout}s")
 
 
-def wait_for_guest_ready_file(vm, path, timeout=5):
+def wait_for_guest_file(vm, path, timeout=5):
     if not vm.agent.call("wait_path", path=path, timeout=timeout):
         pytest.fail(f"guest file {path!r} did not appear within {timeout}s")
 
 
 def write_guest_text(vm, path, content):
     vm.run(["python3", "-c", f"from pathlib import Path; Path({path!r}).write_text({content!r})"])
-
-
-def spawn_ready_capture(vm, namespace, config):
-    ready_file = f"/tmp/phantun-capture-{uuid.uuid4().hex}"
-    capture = spawn_netns_scenario(
-        vm,
-        namespace,
-        "capture_tcp_packet",
-        {**config, "ready_file": ready_file},
-    )
-    timeout = config.get("timeout_sec", 10)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        # A live retransmit can finish capture and remove its readiness file
-        # before the host polls. Successful completion also proves startup.
-        returncode = capture.proc.poll()
-        if returncode is not None:
-            assert_completed(capture.communicate(), "packet capture startup")
-            return capture
-        if vm.run(["test", "-e", ready_file], check=False).returncode == 0:
-            return capture
-        time.sleep(0.1)
-    capture.terminate()
-    pytest.fail(f"packet capture did not become ready within {timeout}s")
-
-
-def spawn_ready_recv_until_timeout(vm, namespace, config):
-    ready_file = f"/tmp/phantun-recv-{time.time_ns()}"
-    receiver = spawn_netns_scenario(
-        vm,
-        namespace,
-        "recv_until_timeout",
-        {**config, "ready_file": ready_file},
-    )
-    wait_for_guest_ready_file(vm, ready_file, timeout=config.get("timeout_sec", 10))
-    return receiver
 
 
 def parse_guest_json(stdout, context):
@@ -438,7 +415,6 @@ def run_ping_pong(vm, src_addr, dst_addr, src_port=None, dst_port=None):
         {"bind_addr": dst_addr, "bind_port": dst_port, "reply": "pong"},
     )
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,

@@ -37,7 +37,6 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_guest_ready_file,
     write_guest_text,
 )
 
@@ -82,7 +81,6 @@ def test_handshake_request_is_injected_and_hidden_from_udp_app(phantun_module, v
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -182,7 +180,6 @@ def test_handshake_request_and_response_are_both_hidden_from_udp_apps(
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -261,7 +258,6 @@ def test_handshake_response_without_request_is_disabled(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -314,10 +310,6 @@ def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(
         "target_addr": NS_ADDR_A if response_enabled else NS_ADDR_B,
         "target_port": src_port if response_enabled else dst_port,
     }
-    prefix = f"/tmp/phantun-consumed-slot-wrap-{uuid.uuid4().hex}"
-    final_ack_ready = f"{prefix}-capture-ready"
-    server_ready = f"{prefix}-server-ready"
-    replay_ready = f"{prefix}-replay-ready"
     final_ack_capture = spawn_netns_scenario(
         vm,
         sender_ns,
@@ -326,7 +318,6 @@ def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(
             **endpoints,
             "payload": control_payload,
             "include_outgoing": True,
-            "ready_file": final_ack_ready,
             "timeout_sec": 20,
         },
     )
@@ -350,7 +341,6 @@ def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(
                     }
                 ],
             )
-        wait_for_guest_ready_file(vm, final_ack_ready, timeout=5)
         server = spawn_netns_scenario(
             vm,
             NS_B,
@@ -359,11 +349,9 @@ def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(
                 "bind_addr": NS_ADDR_B,
                 "bind_port": dst_port,
                 "count": 1,
-                "ready_file": server_ready,
                 "timeout_sec": 20,
             },
         )
-        wait_for_guest_ready_file(vm, server_ready, timeout=5)
         baseline_stats = read_module_stats(vm)
 
         client_result = run_netns_scenario(
@@ -413,11 +401,9 @@ def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(
                 "bind_addr": endpoints["target_addr"],
                 "bind_port": endpoints["target_port"],
                 "count": 3,
-                "ready_file": replay_ready,
                 "timeout_sec": 20,
             },
         )
-        wait_for_guest_ready_file(vm, replay_ready, timeout=5)
 
         if delayed_control:
             assert drop_control.packets(vm, "delay_first_hint") > 0
@@ -486,7 +472,6 @@ def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(
         for process in (server, replay_receiver, final_ack_capture):
             if process is not None and process.proc.poll() is None:
                 process.terminate()
-        vm.run(["rm", "-f", final_ack_ready, server_ready, replay_ready], check=False)
         cleanup_netns_topology(vm)
 
 
@@ -527,7 +512,6 @@ def test_handshake_request_loss_does_not_drop_later_payloads(phantun_module, vm)
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -602,7 +586,6 @@ def test_lost_shaping_hints_allow_reply_without_more_client_data(phantun_module,
                 }
             ],
         )
-    ready_file = f"/tmp/phantun-lost-hints-{uuid.uuid4().hex}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -612,13 +595,11 @@ def test_lost_shaping_hints_allow_reply_without_more_client_data(phantun_module,
             "bind_port": dst_port,
             "count": 1,
             "replies": ["reply-0"],
-            "ready_file": ready_file,
             "timeout_sec": 20,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=10)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -656,7 +637,6 @@ def test_lost_shaping_hints_allow_reply_without_more_client_data(phantun_module,
             request_probe.cleanup(vm)
         if server.proc.poll() is None:
             server.terminate()
-        vm.run(["rm", "-f", ready_file], check=False)
         probe.cleanup(vm)
         cleanup_netns_topology(vm)
 
@@ -688,7 +668,6 @@ def test_completion_releases_handshake_queue_with_lost_response_and_delayed_requ
         "target_addr": NS_ADDR_A,
         "target_port": src_port,
     }
-    prefix = f"/tmp/phantun-handshake-queue-{uuid.uuid4().hex}"
     processes, probes = [], []
 
     def drop(namespace, device, endpoints, payload, name):
@@ -718,10 +697,9 @@ def test_completion_releases_handshake_queue_with_lost_response_and_delayed_requ
             vm,
             NS_A,
             "capture_tcp_packet",
-            {**forward, "payload": REQ, "include_outgoing": True, "ready_file": f"{prefix}-capture", "timeout_sec": 30},
+            {**forward, "payload": REQ, "include_outgoing": True, "timeout_sec": 30},
         )
         processes.append(capture)
-        wait_for_guest_ready_file(vm, f"{prefix}-capture", timeout=10)
         baseline = read_module_stats(vm)
         client = spawn_netns_scenario(
             vm,
@@ -754,12 +732,10 @@ def test_completion_releases_handshake_queue_with_lost_response_and_delayed_requ
                 "bind_addr": NS_ADDR_B,
                 "bind_port": dst_port,
                 "count": 2,
-                "ready_file": f"{prefix}-server",
                 "timeout_sec": 30,
             },
         )
         processes.append(server)
-        wait_for_guest_ready_file(vm, f"{prefix}-server", timeout=10)
         opening_drop.cleanup(vm)
         application = {
             **forward,
@@ -816,7 +792,6 @@ def test_completion_releases_handshake_queue_with_lost_response_and_delayed_requ
                 process.terminate()
         for probe in probes:
             probe.cleanup(vm)
-        vm.run(["rm", "-f", f"{prefix}-capture", f"{prefix}-server"], check=False)
         cleanup_netns_topology(vm)
 
 
@@ -899,9 +874,6 @@ def test_delayed_handshake_response_control_drop_acks_after_recent_tx(phantun_mo
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     prefix = f"/tmp/phantun-control-drop-ack-{uuid.uuid4().hex}"
-    syn_ready = f"{prefix}-syn-ready"
-    synack_ready = f"{prefix}-synack-ready"
-    server_ready = f"{prefix}-server-ready"
     continue_file = f"{prefix}-continue"
     inject_config_file = f"{prefix}-inject.json"
     syn_capture = spawn_netns_scenario(
@@ -914,7 +886,6 @@ def test_delayed_handshake_response_control_drop_acks_after_recent_tx(phantun_mo
             "target_addr": NS_ADDR_B,
             "target_port": dst_port,
             "payload": "",
-            "ready_file": syn_ready,
             "timeout_sec": 20,
         },
     )
@@ -928,7 +899,6 @@ def test_delayed_handshake_response_control_drop_acks_after_recent_tx(phantun_mo
             "target_addr": NS_ADDR_A,
             "target_port": src_port,
             "payload": "",
-            "ready_file": synack_ready,
             "timeout_sec": 20,
         },
     )
@@ -958,8 +928,6 @@ def test_delayed_handshake_response_control_drop_acks_after_recent_tx(phantun_mo
     server = None
     client = None
     try:
-        wait_for_guest_ready_file(vm, syn_ready, timeout=5)
-        wait_for_guest_ready_file(vm, synack_ready, timeout=5)
         server = spawn_netns_scenario(
             vm,
             NS_B,
@@ -970,12 +938,10 @@ def test_delayed_handshake_response_control_drop_acks_after_recent_tx(phantun_mo
                 "count": 2,
                 "inject_after_count": 2,
                 "inject_config_file": inject_config_file,
-                "ready_file": server_ready,
                 "barrier_timeout_sec": 12,
                 "timeout_sec": 20,
             },
         )
-        wait_for_guest_ready_file(vm, server_ready, timeout=5)
         client = spawn_netns_scenario(
             vm,
             NS_A,
@@ -1069,7 +1035,7 @@ def test_delayed_handshake_response_control_drop_acks_after_recent_tx(phantun_mo
         drop_response.cleanup(vm)
         ack_probe.cleanup(vm)
         vm.run(
-            ["rm", "-f", syn_ready, synack_ready, server_ready, continue_file, inject_config_file],
+            ["rm", "-f", continue_file, inject_config_file],
             check=False,
         )
         cleanup_netns_topology(vm)
@@ -1086,7 +1052,6 @@ def test_delayed_handshake_request_does_not_regress_ack(phantun_module, vm):
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
 
-    syn_ready_file = f"/tmp/phantun-syn-capture-{uuid.uuid4().hex}"
     syn_capture = spawn_netns_scenario(
         vm,
         NS_B,
@@ -1097,7 +1062,6 @@ def test_delayed_handshake_request_does_not_regress_ack(phantun_module, vm):
             "target_addr": NS_ADDR_B,
             "target_port": dst_port,
             "payload": "",
-            "ready_file": syn_ready_file,
             "timeout_sec": 30,
         },
     )
@@ -1130,7 +1094,6 @@ def test_delayed_handshake_request_does_not_regress_ack(phantun_module, vm):
     )
 
     try:
-        wait_for_guest_ready_file(vm, syn_ready_file, timeout=30)
         time.sleep(0.2)
 
         # Phase 1: send msg1, establishing the flow while REQ is dropped on ingress.
@@ -1205,7 +1168,6 @@ def test_delayed_handshake_request_does_not_regress_ack(phantun_module, vm):
             )
     finally:
         drop_request.cleanup(vm)
-        vm.run(["rm", "-f", syn_ready_file], check=False)
         cleanup_netns_topology(vm)
 
 
@@ -1231,7 +1193,6 @@ def test_unconsumed_shaping_slot_disarms_after_half_space_progress(phantun_modul
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
 
-    syn_ready_file = f"/tmp/phantun-syn-capture-{uuid.uuid4().hex}"
     syn_capture = spawn_netns_scenario(
         vm,
         NS_B,
@@ -1242,7 +1203,6 @@ def test_unconsumed_shaping_slot_disarms_after_half_space_progress(phantun_modul
             "target_addr": NS_ADDR_B,
             "target_port": dst_port,
             "payload": "",
-            "ready_file": syn_ready_file,
             "timeout_sec": 30,
         },
     )
@@ -1264,8 +1224,6 @@ def test_unconsumed_shaping_slot_disarms_after_half_space_progress(phantun_modul
             }
         ],
     )
-    ready_file_1 = f"/tmp/phantun-slot1-{uuid.uuid4().hex}"
-    ready_file_2 = f"/tmp/phantun-slot2-{uuid.uuid4().hex}"
     server_1 = spawn_netns_scenario(
         vm,
         NS_B,
@@ -1275,13 +1233,10 @@ def test_unconsumed_shaping_slot_disarms_after_half_space_progress(phantun_modul
             "bind_port": dst_port,
             "count": 1,
             "timeout_sec": 15,
-            "ready_file": ready_file_1,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, syn_ready_file, timeout=30)
-        wait_for_guest_ready_file(vm, ready_file_1, timeout=10)
 
         # Phase 1: establish the flow while REQ is dropped on ingress. msg1
         # received by the application proves the responder is ESTABLISHED and
@@ -1327,10 +1282,8 @@ def test_unconsumed_shaping_slot_disarms_after_half_space_progress(phantun_modul
                 "bind_port": dst_port,
                 "count": 3,
                 "timeout_sec": 25,
-                "ready_file": ready_file_2,
             },
         )
-        wait_for_guest_ready_file(vm, ready_file_2, timeout=10)
 
         if drop_request.packets(vm, "drop_slot_req") == 0:
             pytest.fail("reserved handshake_request was never seen/dropped; slot is not armed")
@@ -1395,7 +1348,6 @@ def test_unconsumed_shaping_slot_disarms_after_half_space_progress(phantun_modul
             )
     finally:
         drop_request.cleanup(vm)
-        vm.run(["rm", "-f", syn_ready_file, ready_file_1, ready_file_2], check=False)
         cleanup_netns_topology(vm)
 
 
@@ -1421,7 +1373,6 @@ def test_duplicate_final_ack_during_responder_completion_is_single_winner(phantu
     src_port = PORTS_A[1]
     dst_port = PORTS_B[1]
     open_payload = "final-open"
-    final_ack_ready = f"/tmp/phantun-capture-final-ack-race-{uuid.uuid4().hex}"
     capture_final_ack = spawn_netns_scenario(
         vm,
         NS_B,
@@ -1432,7 +1383,6 @@ def test_duplicate_final_ack_during_responder_completion_is_single_winner(phantu
             "target_addr": NS_ADDR_B,
             "target_port": dst_port,
             "payload": REQ,
-            "ready_file": final_ack_ready,
             "timeout_sec": 20,
         },
     )
@@ -1463,7 +1413,6 @@ def test_duplicate_final_ack_during_responder_completion_is_single_winner(phantu
     )
 
     try:
-        wait_for_guest_ready_file(vm, final_ack_ready, timeout=5)
         run_in_netns(vm, NS_A, ["tc", "qdisc", "replace", "dev", VETH_A, "root", "netem", "delay", "150ms"])
         baseline_stats = read_module_stats(vm)
         client = spawn_netns_scenario(

@@ -34,7 +34,6 @@ from helpers import (
     run_netns_scenario,
     spawn_netns_scenario,
     wait_for_flows_current,
-    wait_for_guest_ready_file,
     write_guest_text,
 )
 
@@ -112,7 +111,6 @@ def test_initial_syn_emit_failure_releases_flow_slot_and_queue(phantun_module, v
     )
 
     try:
-        time.sleep(0.2)
         first = run_netns_scenario(
             vm,
             NS_A,
@@ -174,7 +172,6 @@ def test_responder_synack_emit_failure_does_not_keep_half_open_flow(phantun_modu
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     payload = "queued-before-synack"
-    ready_file = f"/tmp/phantun-synack-emit-failure-{uuid.uuid4().hex}"
     synack_drop = make_netns_output_flag_probe(
         vm,
         NS_B,
@@ -199,12 +196,10 @@ def test_responder_synack_emit_failure_does_not_keep_half_open_flow(phantun_modu
             "bind_port": dst_port,
             "count": 1,
             "timeout_sec": 20,
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         baseline_stats = read_module_stats(vm)
         client = run_netns_scenario(
             vm,
@@ -260,7 +255,6 @@ def test_handshake_request_emit_failure_never_sends_application_data(phantun_mod
     dst_port = PORTS_B[0]
     stale_payload = "queued-before-request"
     fresh_payload = "sent-after-reopen"
-    ready_file = f"/tmp/phantun-request-emit-failure-{uuid.uuid4().hex}"
     request_drop = make_netns_tcp_payload_probe(
         vm,
         NS_A,
@@ -299,12 +293,10 @@ def test_handshake_request_emit_failure_never_sends_application_data(phantun_mod
             "bind_port": dst_port,
             "count": 1,
             "timeout_sec": 20,
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         baseline_stats = read_module_stats(vm)
         first = run_netns_scenario(
             vm,
@@ -376,7 +368,6 @@ def test_handshake_response_emit_failure_tears_down_responder_generation(phantun
     dst_port = PORTS_B[0]
     stale_payload = "opened-before-response"
     fresh_payload = "sent-after-reopen"
-    ready_file = f"/tmp/phantun-response-emit-failure-{uuid.uuid4().hex}"
     response_drop = make_netns_tcp_payload_probe(
         vm,
         NS_B,
@@ -401,12 +392,10 @@ def test_handshake_response_emit_failure_tears_down_responder_generation(phantun
             "bind_port": dst_port,
             "count": 1,
             "timeout_sec": 20,
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         baseline_stats = read_module_stats(vm)
         first = run_netns_scenario(
             vm,
@@ -471,7 +460,6 @@ def test_transient_shaping_output_pressure_keeps_application_progress(phantun_mo
     namespace, device = (NS_A, VETH_A) if control == "request" else (NS_B, VETH_B)
     source, destination = (src_port, dst_port) if control == "request" else (dst_port, src_port)
     payload = REQ if control == "request" else RESP
-    ready = f"/tmp/phantun-control-pressure-{uuid.uuid4().hex}"
     server = None
     request_drop = None
     try:
@@ -553,11 +541,9 @@ def test_transient_shaping_output_pressure_keeps_application_progress(phantun_mo
                 "bind_port": dst_port,
                 "count": 1,
                 "replies": ["reply-after-pressure"],
-                "ready_file": ready,
                 "timeout_sec": 20,
             },
         )
-        wait_for_guest_ready_file(vm, ready, timeout=10)
         baseline = read_module_stats(vm)
         client_result = run_netns_scenario(
             vm,
@@ -596,7 +582,6 @@ def test_transient_shaping_output_pressure_keeps_application_progress(phantun_mo
         if request_drop is not None:
             request_drop.cleanup(vm)
         run_in_netns(vm, namespace, ["tc", "qdisc", "del", "dev", device, "root"], check=False)
-        vm.run(["rm", "-f", ready], check=False)
         cleanup_netns_topology(vm)
 
 
@@ -629,7 +614,6 @@ def test_established_payload_terminal_output_error_tears_down_flow_and_allows_re
                 "timeout_sec": 10,
             },
         )
-        time.sleep(0.2)
         client = spawn_netns_scenario(
             vm,
             NS_A,
@@ -697,7 +681,6 @@ def test_established_payload_terminal_output_error_tears_down_flow_and_allows_re
                 "timeout_sec": 10,
             },
         )
-        time.sleep(0.2)
         fresh_client = run_netns_scenario(
             vm,
             NS_A,
@@ -758,7 +741,6 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
                 }
             ],
         )
-        server_ready_file = f"/tmp/phantun-queued-failure-server-{uuid.uuid4().hex}"
         server_stop_file = f"/tmp/phantun-queued-failure-stop-{uuid.uuid4().hex}"
         server = spawn_netns_scenario(
             vm,
@@ -769,11 +751,9 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
                 "bind_port": dst_port,
                 "count": 1,
                 "timeout_sec": 30,
-                "ready_file": server_ready_file,
                 "stop_file": server_stop_file,
             },
         )
-        wait_for_guest_ready_file(vm, server_ready_file)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -872,7 +852,6 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
             time.sleep(0.1)
 
         wait_for_flows_current(vm, initial_stats["flows_current"], timeout=12)
-        fresh_ready_file = f"/tmp/phantun-queued-failure-fresh-{uuid.uuid4().hex}"
         fresh_server = spawn_netns_scenario(
             vm,
             NS_B,
@@ -882,10 +861,8 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
                 "bind_port": dst_port,
                 "count": 1,
                 "timeout_sec": 10,
-                "ready_file": fresh_ready_file,
             },
         )
-        wait_for_guest_ready_file(vm, fresh_ready_file)
         fresh_client = run_netns_scenario(
             vm,
             NS_A,

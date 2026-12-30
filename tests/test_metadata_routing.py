@@ -34,7 +34,6 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_guest_ready_file,
 )
 
 
@@ -269,7 +268,6 @@ def test_netns_outbound_mark_propagates_to_fake_tcp(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -405,7 +403,6 @@ def test_netns_route_cache_key_includes_policy_metadata(phantun_module, vm, rule
     )
 
     try:
-        time.sleep(0.2)
         stats_before = read_module_stats(vm)
         first = run_netns_scenario(
             vm,
@@ -565,7 +562,6 @@ def test_ipv6_route_cache_key_includes_bound_oif(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         first = run_netns_scenario(
             vm,
             NS_A,
@@ -693,7 +689,6 @@ def test_ipv6_route_cache_key_includes_tclass(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         first = run_netns_scenario(
             vm,
             NS_A,
@@ -805,7 +800,6 @@ def test_netns_inbound_metadata_is_reply_scoped(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -852,8 +846,6 @@ def test_netns_established_payload_ack_uses_inbound_reply_metadata(phantun_modul
     dst_port = PORTS_B[0]
     mark = 0x52
     dscp = 0x16
-    setup_ready = f"/tmp/phantun_ack_setup_{uuid.uuid4().hex}"
-    marked_ready = f"/tmp/phantun_ack_marked_{uuid.uuid4().hex}"
     probes = []
 
     try:
@@ -866,10 +858,8 @@ def test_netns_established_payload_ack_uses_inbound_reply_metadata(phantun_modul
                 "bind_port": dst_port,
                 "count": 1,
                 "timeout_sec": 8,
-                "ready_file": setup_ready,
             },
         )
-        wait_for_guest_ready_file(vm, setup_ready, timeout=5)
         setup = run_netns_scenario(
             vm,
             NS_A,
@@ -922,10 +912,8 @@ def test_netns_established_payload_ack_uses_inbound_reply_metadata(phantun_modul
                 "bind_port": dst_port,
                 "count": 1,
                 "timeout_sec": 8,
-                "ready_file": marked_ready,
             },
         )
-        wait_for_guest_ready_file(vm, marked_ready, timeout=5)
         marked = run_netns_scenario(
             vm,
             NS_A,

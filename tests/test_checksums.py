@@ -1,7 +1,6 @@
 """Generated fake-TCP / reinjected UDP checksums and inbound checksum verification."""
 
 import time
-import uuid
 
 import pytest
 
@@ -28,8 +27,6 @@ from helpers import (
     require_guest_command,
     run_netns_scenario,
     spawn_netns_scenario,
-    spawn_ready_capture,
-    wait_for_guest_ready_file,
 )
 
 
@@ -40,7 +37,6 @@ def test_netns_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_mod
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     payload = "checksum-v4"
-    ready_file = f"/tmp/phantun_csum_v4_{uuid.uuid4().hex}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -50,13 +46,11 @@ def test_netns_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_mod
             "bind_port": dst_port,
             "count": 2,
             "timeout_sec": 20,
-            "ready_file": ready_file,
         },
     )
     capture = None
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         warmup = run_netns_scenario(
             vm,
             NS_A,
@@ -78,9 +72,10 @@ def test_netns_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_mod
                 pytest.fail("checksum warm-up datagram did not establish the flow")
             time.sleep(0.1)
 
-        capture = spawn_ready_capture(
+        capture = spawn_netns_scenario(
             vm,
             NS_B,
+            "capture_tcp_packet",
             {
                 "bind_addr": NS_ADDR_A,
                 "bind_port": src_port,
@@ -130,7 +125,6 @@ def test_ipv6_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_modu
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     payload = "checksum-v6"
-    ready_file = f"/tmp/phantun_csum_v6_{uuid.uuid4().hex}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -140,13 +134,11 @@ def test_ipv6_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_modu
             "bind_port": dst_port,
             "count": 2,
             "timeout_sec": 20,
-            "ready_file": ready_file,
         },
     )
     capture = None
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         warmup = run_netns_scenario(
             vm,
             NS_A,
@@ -168,9 +160,10 @@ def test_ipv6_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_modu
                 pytest.fail("IPv6 checksum warm-up datagram did not establish the flow")
             time.sleep(0.1)
 
-        capture = spawn_ready_capture(
+        capture = spawn_netns_scenario(
             vm,
             NS_B,
+            "capture_tcp_packet",
             {
                 "bind_addr": NS6_ADDR_A,
                 "bind_port": src_port,
@@ -226,8 +219,6 @@ def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module,
         if gso
         else ["A", "BCD", "e" * 17, "f" * 127, "g" * 1439, "h" * (1440 if ipv6 else 1460)]
     )
-    ready_file = f"/tmp/phantun-udp-csum-recv-{uuid.uuid4().hex}"
-    capture_ready = f"/tmp/phantun-udp-csum-capture-{uuid.uuid4().hex}"
     server = capture = None
     try:
         server = spawn_netns_scenario(
@@ -240,10 +231,8 @@ def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module,
                 "count": len(payloads) + 1,
                 "replies": ["ready"],
                 "timeout_sec": 20,
-                "ready_file": ready_file,
             },
         )
-        wait_for_guest_ready_file(vm, ready_file)
         warmup = run_netns_scenario(
             vm,
             NS_A,
@@ -272,10 +261,8 @@ def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module,
                 "target_port": dst_port,
                 "count": len(payloads),
                 "timeout_sec": 20,
-                "ready_file": capture_ready,
             },
         )
-        wait_for_guest_ready_file(vm, capture_ready)
         sender = run_netns_scenario(
             vm,
             NS_A,
@@ -308,7 +295,6 @@ def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module,
             capture.terminate()
         if server is not None:
             server.terminate()
-        vm.run(["rm", "-f", ready_file, capture_ready], check=False)
         cleanup_netns_topology(vm)
 
 

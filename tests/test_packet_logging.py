@@ -1,7 +1,5 @@
 """Packet diagnostics are bounded without suppressing accounting or delivery."""
 
-import uuid
-
 import pytest
 
 from helpers import (
@@ -22,7 +20,6 @@ from helpers import (
     require_guest_command,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_guest_ready_file,
 )
 
 PACKETS = 64
@@ -85,7 +82,6 @@ def test_packet_diagnostics_are_ratelimited(phantun_module, vm, path):
                     for index, flags in enumerate(("rst", "rst | ack"))
                 ],
             )
-            ready = f"/tmp/phantun-log-receiver-{uuid.uuid4().hex}"
             server = spawn_netns_scenario(
                 vm,
                 NS_A,
@@ -95,10 +91,8 @@ def test_packet_diagnostics_are_ratelimited(phantun_module, vm, path):
                     "bind_port": PORTS_A[0],
                     "count": PACKETS,
                     "timeout_sec": 60,
-                    "ready_file": ready,
                 },
             )
-            wait_for_guest_ready_file(vm, ready)
 
         initial = read_module_stats(vm)
         level = "warn" if path == "warning" else "info"
@@ -157,14 +151,17 @@ def test_packet_diagnostics_are_ratelimited(phantun_module, vm, path):
         assert final["handshake_retries_exhausted"] == initial["handshake_retries_exhausted"]
 
         if path == "warning":
-            ready = f"/tmp/phantun-log-receiver-{uuid.uuid4().hex}"
             server = spawn_netns_scenario(
                 vm,
                 NS_B,
                 "recv_many",
-                {"bind_addr": NS_ADDR_B, "bind_port": PORTS_B[0], "count": 1, "timeout_sec": 30, "ready_file": ready},
+                {
+                    "bind_addr": NS_ADDR_B,
+                    "bind_port": PORTS_B[0],
+                    "count": 1,
+                    "timeout_sec": 30,
+                },
             )
-            wait_for_guest_ready_file(vm, ready)
             probe.cleanup(vm)
             recovery = run_netns_scenario(vm, NS_A, "send_many", {**FORWARD, "payloads": ["recovered"]})
             assert_completed(recovery, "sender after local emit errors")

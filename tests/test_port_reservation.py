@@ -13,7 +13,6 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_guest_scenario,
-    wait_for_guest_ready_file,
 )
 
 
@@ -50,7 +49,6 @@ def assert_tcp_bind_errno(result, expected_errno, bind_addr, bind_port):
 
 
 def start_guest_tcp_listener(vm, bind_addr, bind_port):
-    ready_file = f"/tmp/phantun-tcp-listener-{uuid.uuid4().hex}"
     stop_file = f"/tmp/phantun-tcp-listener-stop-{uuid.uuid4().hex}"
     listener = spawn_guest_scenario(
         vm,
@@ -58,11 +56,9 @@ def start_guest_tcp_listener(vm, bind_addr, bind_port):
         {
             "bind_addr": bind_addr,
             "bind_port": bind_port,
-            "ready_file": ready_file,
             "stop_file": stop_file,
         },
     )
-    wait_for_guest_ready_file(vm, ready_file, timeout=5)
     return listener, stop_file
 
 

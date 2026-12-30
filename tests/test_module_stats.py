@@ -1,7 +1,6 @@
 """sysfs stats counters and skb drop attribution."""
 
 import time
-import uuid
 
 import pytest
 
@@ -23,7 +22,6 @@ from helpers import (
     read_module_stats,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_guest_ready_file,
 )
 
 
@@ -74,7 +72,6 @@ def test_sysfs_stats_exist_and_increment(phantun_module, vm):
     ensure_netns_topology(vm)
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
-    ready_file = f"/tmp/phantun-stats-server-{time.monotonic_ns()}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -84,12 +81,10 @@ def test_sysfs_stats_exist_and_increment(phantun_module, vm):
             "bind_port": dst_port,
             "count": 2,
             "replies": ["reply-0", "reply-1"],
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -168,7 +163,6 @@ def test_translated_udp_does_not_hit_kfree_skb_tracepoint(symbolic_kfree_skb_mod
         # (phantun_local_out established tail, phantun_flush_queued_udp tail)
         # must free the consumed skb via consume_skb, so neither location may
         # appear as a kfree_skb (drop) event.
-        ready_file = f"/tmp/phantun-trace-echo-{uuid.uuid4().hex}"
         server = spawn_netns_scenario(
             vm,
             NS_B,
@@ -178,10 +172,8 @@ def test_translated_udp_does_not_hit_kfree_skb_tracepoint(symbolic_kfree_skb_mod
                 "bind_port": dst_port,
                 "count": 1,
                 "timeout_sec": 15,
-                "ready_file": ready_file,
             },
         )
-        wait_for_guest_ready_file(vm, ready_file, timeout=10)
         client = run_netns_scenario(
             vm,
             NS_A,

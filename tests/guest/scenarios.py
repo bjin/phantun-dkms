@@ -13,6 +13,16 @@ import wire
 
 TIMEOUT_SEC = 5
 
+_announce_pending = False
+
+
+def _ready():
+    """Tell the spawn helpers in tests/helpers.py that this scenario can receive now."""
+    global _announce_pending
+    if _announce_pending:
+        _announce_pending = False
+        print("ready", flush=True)
+
 
 def _scope_id(scope_dev):
     return socket.if_nametoindex(scope_dev) if scope_dev else 0
@@ -59,6 +69,7 @@ def _socket(
     if family == socket.AF_INET6 and ipv6_tclass is not None:
         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_TCLASS, int(ipv6_tclass))
     sock.bind(_addr_tuple(bind_addr, bind_port, bind_scope_dev))
+    _ready()
     return sock
 
 
@@ -121,21 +132,14 @@ def ping_client(config):
 def echo_server(config):
     payloads = []
     target_count = config["count"]
-    ready_file = config.get("ready_file")
 
     with _socket(config["bind_addr"], config["bind_port"], config.get("timeout_sec")) as sock:
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
-        try:
-            while len(payloads) < target_count:
-                data, addr = sock.recvfrom(2048)
-                text = data.decode()
-                payloads.append(text)
-                if len(payloads) <= config.get("echo_count", target_count):
-                    sock.sendto(data, addr)
-        finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
+        while len(payloads) < target_count:
+            data, addr = sock.recvfrom(2048)
+            text = data.decode()
+            payloads.append(text)
+            if len(payloads) <= config.get("echo_count", target_count):
+                sock.sendto(data, addr)
 
     _emit({"received": payloads})
 
@@ -234,28 +238,21 @@ def liveness_window(config):
 def recv_many(config):
     received = []
     target_count = config["count"]
-    ready_file = config.get("ready_file")
     # Left in place when the receiver exits so a test can still observe it if
     # later datagrams finish the receive loop immediately; the test removes it.
     first_received_file = config.get("first_received_file")
 
     with _socket(config["bind_addr"], config["bind_port"], config.get("timeout_sec")) as sock:
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
-        try:
-            while len(received) < target_count:
-                data, addr = sock.recvfrom(2048)
-                received.append(
-                    {
-                        "message": data.decode(),
-                        "peer": [addr[0], addr[1]],
-                    }
-                )
-                if first_received_file and len(received) == 1:
-                    Path(first_received_file).write_text("ready\n")
-        finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
+        while len(received) < target_count:
+            data, addr = sock.recvfrom(2048)
+            received.append(
+                {
+                    "message": data.decode(),
+                    "peer": [addr[0], addr[1]],
+                }
+            )
+            if first_received_file and len(received) == 1:
+                Path(first_received_file).write_text("ready\n")
 
     _emit({"received": received})
 
@@ -263,7 +260,6 @@ def recv_many(config):
 def recv_until_timeout(config):
     received = []
     target_count = config.get("count", 1)
-    ready_file = config.get("ready_file")
     stop_file = config.get("stop_file")
     timeout_sec = config.get("timeout_sec")
     deadline = time.time() + (timeout_sec if timeout_sec is not None else TIMEOUT_SEC)
@@ -271,8 +267,6 @@ def recv_until_timeout(config):
     stopped = False
 
     with _socket(config["bind_addr"], config["bind_port"], 0.1 if stop_file else timeout_sec) as sock:
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
         try:
             while len(received) < target_count:
                 if stop_file and Path(stop_file).exists():
@@ -296,8 +290,6 @@ def recv_until_timeout(config):
                     }
                 )
         finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
             if stop_file:
                 Path(stop_file).unlink(missing_ok=True)
 
@@ -358,8 +350,6 @@ def recv_many_reply(config):
     target_count = config["count"]
 
     with _socket(config["bind_addr"], config["bind_port"], config.get("timeout_sec")) as sock:
-        if config.get("ready_file"):
-            Path(config["ready_file"]).write_text("ready\n")
 
         while len(received) < target_count:
             data, addr = sock.recvfrom(2048)
@@ -412,7 +402,6 @@ def send_many_recv(config):
 
 def ack_suppression_barrier_server(config):
     received = []
-    ready_file = config.get("ready_file")
     first_received_file = config["first_received_file"]
     send_reply_file = config["send_reply_file"]
     immediate_received_file = config["immediate_received_file"]
@@ -421,8 +410,6 @@ def ack_suppression_barrier_server(config):
     reply_payload = config.get("reply_payload", "reply")
 
     with _socket(config["bind_addr"], config["bind_port"], config.get("timeout_sec")) as sock:
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
         try:
             data, addr = sock.recvfrom(2048)
             received.append({"message": data.decode(), "peer": [addr[0], addr[1]]})
@@ -441,8 +428,6 @@ def ack_suppression_barrier_server(config):
             data, addr = sock.recvfrom(2048)
             received.append({"message": data.decode(), "peer": [addr[0], addr[1]]})
         finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
             Path(first_received_file).unlink(missing_ok=True)
             Path(immediate_received_file).unlink(missing_ok=True)
 
@@ -501,13 +486,10 @@ def recv_many_then_inject_tcp(config):
     target_count = config["count"]
     inject_after_count = config.get("inject_after_count", target_count)
     inject_config_file = config["inject_config_file"]
-    ready_file = config.get("ready_file")
     barrier_timeout_sec = config.get("barrier_timeout_sec", TIMEOUT_SEC)
     injected = False
 
     with _socket(config["bind_addr"], config["bind_port"], config.get("timeout_sec")) as sock:
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
         try:
             while len(received) < target_count:
                 data, addr = sock.recvfrom(2048)
@@ -518,8 +500,6 @@ def recv_many_then_inject_tcp(config):
                     _send_ipv4_tcp_packet(inject_config)
                     injected = True
         finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
             Path(inject_config_file).unlink(missing_ok=True)
 
     _emit({"received": received, "injected": injected})
@@ -610,11 +590,11 @@ def _tcp_listener(bind_addr, bind_port, backlog=1, v6only=None):
         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, int(v6only))
     sock.bind((bind_addr, bind_port))
     sock.listen(backlog)
+    _ready()
     return sock
 
 
 def hold_tcp_listener(config):
-    ready_file = config.get("ready_file")
     stop_file = config.get("stop_file")
     stopped = False
 
@@ -624,8 +604,6 @@ def hold_tcp_listener(config):
         config.get("backlog", 1),
         config.get("v6only"),
     ) as sock:
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
         try:
             _emit(
                 {
@@ -648,8 +626,6 @@ def hold_tcp_listener(config):
                     break
                 time.sleep(0.1)
         finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
             if stop_file:
                 Path(stop_file).unlink(missing_ok=True)
 
@@ -674,7 +650,6 @@ def tcp_bind_listen(config):
 
 
 def tcp_timewait_server(config):
-    ready_file = config.get("ready_file")
     accepted = 0
     fin_seen_dir = config.get("fin_seen_dir")
     bound_dir = config.get("bound_dir")
@@ -686,27 +661,21 @@ def tcp_timewait_server(config):
 
     with _tcp_listener(config["bind_addr"], config["bind_port"], config["count"]) as listener:
         listener.settimeout(config.get("timeout_sec", TIMEOUT_SEC))
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
-        try:
-            while accepted < config["count"]:
-                conn, _ = listener.accept()
-                with conn:
-                    peer_port = conn.getpeername()[1]
-                    conn.settimeout(config.get("timeout_sec", TIMEOUT_SEC))
-                    while conn.recv(4096):
-                        pass
-                    if fin_seen_dir:
-                        (Path(fin_seen_dir) / str(peer_port)).write_text("ready\n")
-                    if bound_dir:
-                        _wait_for_file(
-                            str(Path(bound_dir) / str(peer_port)),
-                            config.get("timeout_sec", TIMEOUT_SEC),
-                        )
-                accepted += 1
-        finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
+        while accepted < config["count"]:
+            conn, _ = listener.accept()
+            with conn:
+                peer_port = conn.getpeername()[1]
+                conn.settimeout(config.get("timeout_sec", TIMEOUT_SEC))
+                while conn.recv(4096):
+                    pass
+                if fin_seen_dir:
+                    (Path(fin_seen_dir) / str(peer_port)).write_text("ready\n")
+                if bound_dir:
+                    _wait_for_file(
+                        str(Path(bound_dir) / str(peer_port)),
+                        config.get("timeout_sec", TIMEOUT_SEC),
+                    )
+            accepted += 1
 
     _emit({"accepted": accepted})
 
@@ -895,26 +864,20 @@ def send_tcp_packet(config):
 def send_tcp_packets(config):
     packets = config["packets"]
     delay_sec = config.get("delay_ms", 0) / 1000.0
-    ready_file = config.get("ready_file")
     stop_file = config.get("stop_file")
     sent = 0
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW) as raw_sock:
-            raw_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-            for index, packet in enumerate(packets):
-                if stop_file and Path(stop_file).exists():
-                    break
-                raw_sock.sendto(_build_tcp_packet(packet), (packet["target_addr"], 0))
-                sent += 1
-                if sent == 1 and ready_file:
-                    Path(ready_file).write_text("ready\n")
-                if delay_sec and index + 1 < len(packets):
-                    time.sleep(delay_sec)
-        _emit({"sent": sent})
-    finally:
-        if ready_file:
-            Path(ready_file).unlink(missing_ok=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW) as raw_sock:
+        raw_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+        for index, packet in enumerate(packets):
+            if stop_file and Path(stop_file).exists():
+                break
+            raw_sock.sendto(_build_tcp_packet(packet), (packet["target_addr"], 0))
+            sent += 1
+            _ready()
+            if delay_sec and index + 1 < len(packets):
+                time.sleep(delay_sec)
+    _emit({"sent": sent})
 
 
 def send_ipv4_udp_fragments(config):
@@ -1008,7 +971,6 @@ def replace_responder_generations(config):
 
 def late_collision_peer(config):
     """Drive one delayed role handoff without host-side timing windows."""
-    ready_file = Path(config["ready_file"])
     local_isn = None
     first_syn_at = None
     synack_at = None
@@ -1022,63 +984,60 @@ def late_collision_peer(config):
     }
     with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP) as raw_sock:
         raw_sock.bind((config["bind_addr"], 0))
+        _ready()
         deadline = time.monotonic() + config.get("timeout_sec", 30)
-        ready_file.write_text("ready\n")
-        try:
-            while True:
-                raw_sock.settimeout(max(0.001, deadline - time.monotonic()))
-                segment = wire.parse_tcp(raw_sock.recv(65535))
-                if (
-                    segment is None
-                    or segment.src != config["target_addr"]
-                    or (segment.sport, segment.dport) != (config["target_port"], config["bind_port"])
-                ):
-                    continue
-                now = time.monotonic()
-                if segment.flags == wire.parse_flags("syn"):
-                    syn_packets += 1
-                    if local_isn is None:
-                        local_isn = segment.seq
-                        first_syn_at = now
-                        if local_isn == 0:
-                            # No unsigned ISN can beat zero; report this rare
-                            # fixture limitation rather than test an exact tie.
-                            _emit({"local_isn": local_isn})
-                            return
-                        _send_ipv4_tcp_packet({**peer, "flags": "syn", "seq": 0})
-                elif segment.flags == wire.parse_flags("syn|ack"):
-                    synack_packets += 1
-                    if synack_at is None:
-                        synack_at = now
-                        if segment.ack != 1:
-                            raise RuntimeError(f"unexpected collision SYNACK ACK: {segment.ack}")
-                        # The same egress netem delay applies independently to
-                        # the opener and this final ACK/application datagram.
-                        _send_ipv4_tcp_packet(
-                            {
-                                **peer,
-                                "flags": "ack",
-                                "seq": 1,
-                                "ack": segment.seq + 1,
-                                "payload": config["reply"],
-                            }
-                        )
-                elif segment.flags & wire.TCP_FLAGS["rst"]:
-                    raise RuntimeError("role handoff expired before queued UDP arrived")
-                elif synack_at is not None and segment.payload:
-                    _emit(
+        while True:
+            raw_sock.settimeout(max(0.001, deadline - time.monotonic()))
+            segment = wire.parse_tcp(raw_sock.recv(65535))
+            if (
+                segment is None
+                or segment.src != config["target_addr"]
+                or (segment.sport, segment.dport) != (config["target_port"], config["bind_port"])
+            ):
+                continue
+            now = time.monotonic()
+            if segment.flags == wire.parse_flags("syn"):
+                syn_packets += 1
+                if local_isn is None:
+                    local_isn = segment.seq
+                    first_syn_at = now
+                    if local_isn == 0:
+                        # No unsigned ISN can beat zero; report this rare
+                        # fixture limitation rather than test an exact tie.
+                        _emit({"local_isn": local_isn})
+                        return
+                    _send_ipv4_tcp_packet({**peer, "flags": "syn", "seq": 0})
+            elif segment.flags == wire.parse_flags("syn|ack"):
+                synack_packets += 1
+                if synack_at is None:
+                    synack_at = now
+                    if segment.ack != 1:
+                        raise RuntimeError(f"unexpected collision SYNACK ACK: {segment.ack}")
+                    # The same egress netem delay applies independently to
+                    # the opener and this final ACK/application datagram.
+                    _send_ipv4_tcp_packet(
                         {
-                            "local_isn": local_isn,
-                            "syn_packets": syn_packets,
-                            "synack_packets": synack_packets,
-                            "synack_after_sec": synack_at - first_syn_at,
-                            "queued_after_sec": now - first_syn_at,
-                            "payload": segment.payload.decode(),
+                            **peer,
+                            "flags": "ack",
+                            "seq": 1,
+                            "ack": segment.seq + 1,
+                            "payload": config["reply"],
                         }
                     )
-                    return
-        finally:
-            ready_file.unlink(missing_ok=True)
+            elif segment.flags & wire.TCP_FLAGS["rst"]:
+                raise RuntimeError("role handoff expired before queued UDP arrived")
+            elif synack_at is not None and segment.payload:
+                _emit(
+                    {
+                        "local_isn": local_isn,
+                        "syn_packets": syn_packets,
+                        "synack_packets": synack_packets,
+                        "synack_after_sec": synack_at - first_syn_at,
+                        "queued_after_sec": now - first_syn_at,
+                        "payload": segment.payload.decode(),
+                    }
+                )
+                return
 
 
 def capture_tcp_packet(config):
@@ -1090,42 +1049,35 @@ def capture_tcp_packet(config):
         expected["ack"] = config["ack"]
     if "payload" in config:
         expected["payload"] = config["payload"].encode()
-    ready_file = config.get("ready_file")
 
     # ETH_P_ALL taps sender output too, before a peer's netdev ingress drop.
     eth_type = wire.ETH_P_IPV6 if wire.is_ipv6(config["bind_addr"]) else wire.ETH_P_IP
     protocol = 0x0003 if config.get("include_outgoing") else eth_type
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(protocol)) as raw_sock:
         raw_sock.settimeout(config.get("timeout_sec", TIMEOUT_SEC))
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
-        try:
-            while True:
-                segment = wire.parse_tcp(raw_sock.recv(65535)[14:])
-                if segment is None or (segment.src, segment.sport, segment.dst, segment.dport) != endpoints:
-                    continue
-                if any(getattr(segment, name) != value for name, value in expected.items()):
-                    continue
-                _emit(
-                    {
-                        "seq": segment.seq,
-                        "ack": segment.ack,
-                        "flags": segment.flags,
-                        "payload": segment.payload.decode(errors="ignore"),
-                        "csum_state": segment.checksum,
-                    }
-                )
-                return
-        finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
+        _ready()
+        while True:
+            segment = wire.parse_tcp(raw_sock.recv(65535)[14:])
+            if segment is None or (segment.src, segment.sport, segment.dst, segment.dport) != endpoints:
+                continue
+            if any(getattr(segment, name) != value for name, value in expected.items()):
+                continue
+            _emit(
+                {
+                    "seq": segment.seq,
+                    "ack": segment.ack,
+                    "flags": segment.flags,
+                    "payload": segment.payload.decode(errors="ignore"),
+                    "csum_state": segment.checksum,
+                }
+            )
+            return
 
 
 def capture_udp_packets(config):
     src_addr = config["bind_addr"]
     dst_addr = config["target_addr"]
     family = socket.AF_INET6 if ":" in src_addr else socket.AF_INET
-    ready_file = config.get("ready_file")
     packets = []
 
     # Raw IP sockets observe the manufactured UDP packet before UDP delivery,
@@ -1134,42 +1086,38 @@ def capture_udp_packets(config):
     with socket.socket(family, socket.SOCK_RAW, socket.IPPROTO_UDP) as raw_sock:
         raw_sock.bind(_addr_tuple(dst_addr, 0))
         raw_sock.settimeout(config.get("timeout_sec", TIMEOUT_SEC))
-        if ready_file:
-            Path(ready_file).write_text("ready\n")
-        try:
-            while len(packets) < config["count"]:
-                packet, peer = raw_sock.recvfrom(65535)
-                if peer[0] != src_addr:
+        _ready()
+        while len(packets) < config["count"]:
+            packet, peer = raw_sock.recvfrom(65535)
+            if peer[0] != src_addr:
+                continue
+            if family == socket.AF_INET:
+                if len(packet) < 20:
                     continue
-                if family == socket.AF_INET:
-                    if len(packet) < 20:
-                        continue
-                    ihl = (packet[0] & 0x0F) * 4
-                    total_len = struct.unpack("!H", packet[2:4])[0]
-                    segment = packet[ihl:total_len]
-                    src_bytes, dst_bytes = packet[12:16], packet[16:20]
-                else:
-                    segment = packet
-                    src_bytes = socket.inet_pton(family, peer[0])
-                    dst_bytes = socket.inet_pton(family, dst_addr)
-                if len(segment) < 8:
-                    continue
-                src_port, dst_port, udp_len, udp_check = struct.unpack("!HHHH", segment[:8])
-                if src_port != config["bind_port"] or dst_port != config["target_port"]:
-                    continue
-                if udp_len < 8 or udp_len > len(segment):
-                    continue
-                segment = segment[:udp_len]
-                pseudo = wire.pseudo_header(src_bytes, dst_bytes, socket.IPPROTO_UDP, udp_len)
-                packets.append(
-                    {
-                        "payload": segment[8:].decode(),
-                        "checksum_valid": udp_check != 0 and wire.checksum(pseudo + segment) == 0,
-                    }
-                )
-        finally:
-            if ready_file:
-                Path(ready_file).unlink(missing_ok=True)
+                ihl = (packet[0] & 0x0F) * 4
+                total_len = struct.unpack("!H", packet[2:4])[0]
+                segment = packet[ihl:total_len]
+                src_bytes, dst_bytes = packet[12:16], packet[16:20]
+            else:
+                segment = packet
+                src_bytes = socket.inet_pton(family, peer[0])
+                dst_bytes = socket.inet_pton(family, dst_addr)
+            if len(segment) < 8:
+                continue
+            src_port, dst_port, udp_len, udp_check = struct.unpack("!HHHH", segment[:8])
+            if src_port != config["bind_port"] or dst_port != config["target_port"]:
+                continue
+            if udp_len < 8 or udp_len > len(segment):
+                continue
+            segment = segment[:udp_len]
+            pseudo = wire.pseudo_header(src_bytes, dst_bytes, socket.IPPROTO_UDP, udp_len)
+            packets.append(
+                {
+                    "payload": segment[8:].decode(),
+                    "checksum_valid": udp_check != 0 and wire.checksum(pseudo + segment) == 0,
+                }
+            )
+
     _emit({"packets": packets})
 
 
@@ -1218,6 +1166,8 @@ def main(argv):
     if handler is None:
         raise SystemExit(f"unknown scenario: {scenario}")
 
+    global _announce_pending
+    _announce_pending = config.pop("announce_ready", False)
     handler(config)
 
 

@@ -28,7 +28,6 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_guest_ready_file,
 )
 
 WG_ADDR_A = "10.10.0.1/24"
@@ -426,7 +425,6 @@ def test_kernel_wireguard_timewait_ack_uses_safe_socket_metadata(phantun_module,
     load_wireguard_module(phantun_module, handshake_timeout_ms=200, handshake_retries=1)
     ensure_netns_topology(vm)
 
-    server_ready = f"/tmp/phantun-wg-timewait-server-{uuid.uuid4().hex}"
     fin_seen_dir = f"/tmp/phantun-wg-timewait-fin-{uuid.uuid4().hex}"
     bound_dir = f"/tmp/phantun-wg-timewait-bound-{uuid.uuid4().hex}"
     key_a_path = "/tmp/wg-a.key"
@@ -447,13 +445,11 @@ def test_kernel_wireguard_timewait_ack_uses_safe_socket_metadata(phantun_module,
                 "bind_addr": WG_PEER_B,
                 "bind_port": TIMEWAIT_SERVER_PORT,
                 "count": len(TIMEWAIT_CLIENT_PORTS),
-                "ready_file": server_ready,
                 "fin_seen_dir": fin_seen_dir,
                 "bound_dir": bound_dir,
                 "timeout_sec": 30,
             },
         )
-        wait_for_guest_ready_file(vm, server_ready, timeout=10)
 
         # Wait until the unbound FIN reaches the peer, then bind the live
         # socket before the peer closes it. The barrier makes the resulting
@@ -538,7 +534,7 @@ def test_kernel_wireguard_timewait_ack_uses_safe_socket_metadata(phantun_module,
             server.terminate()
         run_in_netns(vm, NS_A, ["ip", "link", "del", "wg0"], check=False)
         run_in_netns(vm, NS_B, ["ip", "link", "del", "wg0"], check=False)
-        vm.run(["rm", "-rf", key_a_path, key_b_path, server_ready, fin_seen_dir, bound_dir], check=False)
+        vm.run(["rm", "-rf", key_a_path, key_b_path, fin_seen_dir, bound_dir], check=False)
         if ack_probe is not None:
             ack_probe.cleanup(vm)
         cleanup_netns_topology(vm)

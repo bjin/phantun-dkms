@@ -24,8 +24,7 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    spawn_ready_capture,
-    wait_for_guest_ready_file,
+    wait_for_guest_file,
 )
 
 ROUTER_NS = "pht-r"
@@ -283,7 +282,6 @@ def test_netns_generated_fake_tcp_bypasses_output_invalid_drop(phantun_module, v
 
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
-    ready_file = f"/tmp/phantun_output_ct_{uuid.uuid4().hex}"
     probe_a = make_netns_output_invalid_drop_probe(vm, NS_A)
     probe_b = make_netns_output_invalid_drop_probe(vm, NS_B)
     server = spawn_netns_scenario(
@@ -296,12 +294,10 @@ def test_netns_generated_fake_tcp_bypasses_output_invalid_drop(phantun_module, v
             "count": 1,
             "replies": ["strict-reply"],
             "timeout_sec": 15,
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -362,7 +358,6 @@ def test_netns_reinjected_udp_passes_conntrack_input_policy(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -423,7 +418,6 @@ def test_netns_reinjected_udp_is_established_without_explicit_port_allow(phantun
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -473,7 +467,6 @@ def test_netns_tcp_mark_collision_does_not_bypass_translation(phantun_module, vm
     ensure_netns_topology(vm)
     src_port, dst_port = PORTS_A[0], PORTS_B[0]
     table = f"phantun_cookie_{uuid.uuid4().hex[:8]}"
-    ready_file = f"/tmp/phantun-cookie-ready-{uuid.uuid4().hex}"
     received_file = f"/tmp/phantun-cookie-received-{uuid.uuid4().hex}"
     server = None
     try:
@@ -531,11 +524,9 @@ def test_netns_tcp_mark_collision_does_not_bypass_translation(phantun_module, vm
                 "bind_port": dst_port,
                 "count": 2,
                 "timeout_sec": 20,
-                "ready_file": ready_file,
                 "first_received_file": received_file,
             },
         )
-        wait_for_guest_ready_file(vm, ready_file)
         sender_config = {
             "bind_addr": NS_ADDR_A,
             "bind_port": src_port,
@@ -544,7 +535,7 @@ def test_netns_tcp_mark_collision_does_not_bypass_translation(phantun_module, vm
         }
         warmup = run_netns_scenario(vm, NS_A, "send_many", {**sender_config, "payloads": ["warmup"]}, timeout=10)
         assert_completed(warmup, "mark-collision warm-up")
-        wait_for_guest_ready_file(vm, received_file)
+        wait_for_guest_file(vm, received_file)
         cookie_result = run_in_netns(vm, NS_B, ["nft", "-j", "list", "set", "inet", table, "cookies"])
         cookie_data = parse_guest_json(cookie_result.stdout, "reinjection cookie set")
         cookies = [
@@ -599,7 +590,7 @@ def test_netns_tcp_mark_collision_does_not_bypass_translation(phantun_module, vm
         if server is not None:
             server.terminate()
         run_in_netns(vm, NS_B, ["nft", "delete", "table", "inet", table], check=False)
-        vm.run(["rm", "-f", ready_file, received_file], check=False)
+        vm.run(["rm", "-f", received_file], check=False)
         cleanup_netns_topology(vm)
 
 
@@ -607,7 +598,6 @@ def test_netns_old_reinject_mark_constant_does_not_bypass_raw_udp_drop(phantun_m
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     old_public_mark = 0x50485455
-    ready_file = f"/tmp/phantun_old_reinject_{uuid.uuid4().hex}"
 
     phantun_module.load(managed_netns="all", managed_local_ports=str(dst_port))
     ensure_netns_topology(vm)
@@ -634,12 +624,10 @@ def test_netns_old_reinject_mark_constant_does_not_bypass_raw_udp_drop(phantun_m
             "bind_port": dst_port,
             "count": 1,
             "timeout_sec": 1,
-            "ready_file": ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -705,9 +693,10 @@ def test_forwarded_fake_tcp_is_not_owned_in_prerouting(phantun_module, vm):
             }
         ],
     )
-    dst_capture = spawn_ready_capture(
+    dst_capture = spawn_netns_scenario(
         vm,
         NS_B,
+        "capture_tcp_packet",
         {
             "bind_addr": FWD_ADDR_A,
             "bind_port": src_port,

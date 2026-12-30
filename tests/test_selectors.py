@@ -31,7 +31,6 @@ from helpers import (
     run_ping_pong,
     spawn_guest_scenario,
     spawn_netns_scenario,
-    wait_for_guest_ready_file,
 )
 
 
@@ -58,7 +57,6 @@ def test_managed_remote_peers_filter_blocks_unmatched_remote_peer(phantun_module
     )
 
     try:
-        time.sleep(0.2)
         # The OUTPUT probe intentionally drops raw UDP. If the managed-remote-peer
         # filter bypasses translation correctly, sendto fails locally and the
         # server receives nothing.
@@ -118,7 +116,6 @@ def test_managed_remote_peers_filter_blocks_unmatched_peer_port(phantun_module, 
     # filter bypasses translation correctly, sendto fails locally and the
     # server receives nothing.
     try:
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -172,7 +169,6 @@ def test_peer_only_mode_translates_matching_peers(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -263,7 +259,6 @@ def test_intersection_mode_requires_local_and_remote_match(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -444,7 +439,6 @@ def test_loopback_localhost_udp_on_managed_port_is_ignored(phantun_module, vm):
     server_result = None
 
     try:
-        time.sleep(0.2)
         client = run_guest_scenario(
             vm,
             "ping_client",
@@ -513,7 +507,6 @@ def test_default_init_mode_leaves_non_init_netns_udp_untranslated(phantun_module
     )
 
     try:
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -616,7 +609,6 @@ def test_inbound_udp_to_managed_local_port_is_dropped(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -646,7 +638,6 @@ def test_inbound_udp_to_managed_local_port_is_dropped(phantun_module, vm):
 def test_netns_fragmented_raw_udp_is_dropped_after_defrag(phantun_module, vm):
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
-    ready_file = f"/tmp/phantun_frag_udp_{uuid.uuid4().hex}"
 
     phantun_module.load(managed_netns="all", managed_local_ports=str(dst_port), ip_families="ipv4")
     ensure_netns_topology(vm)
@@ -660,13 +651,11 @@ def test_netns_fragmented_raw_udp_is_dropped_after_defrag(phantun_module, vm):
             "bind_port": dst_port,
             "count": 1,
             "timeout_sec": 1,
-            "ready_file": ready_file,
         },
     )
     baseline_stats = read_module_stats(vm)
 
     try:
-        wait_for_guest_ready_file(vm, ready_file, timeout=5)
         sender = run_netns_scenario(
             vm,
             NS_A,
@@ -710,7 +699,6 @@ def test_ipv6_destination_options_udp_ownership(phantun_module, vm, managed):
     phantun_module.load(managed_netns="all", managed_local_ports=str(PORTS_B[0]))
     ensure_netns_topology(vm, with_ipv6=True)
     dst_port = PORTS_B[0] if managed else PORTS_B[0] + 1
-    ready_file = f"/tmp/phantun-ipv6-options-{uuid.uuid4().hex}"
     stop_file = f"/tmp/phantun-ipv6-options-stop-{uuid.uuid4().hex}"
     receiver = None
     before = read_module_stat(vm, "udp_raw_inbound_dropped")
@@ -724,11 +712,9 @@ def test_ipv6_destination_options_udp_ownership(phantun_module, vm, managed):
                 "bind_port": dst_port,
                 "count": 1,
                 "timeout_sec": 20,
-                "ready_file": ready_file,
                 "stop_file": stop_file,
             },
         )
-        wait_for_guest_ready_file(vm, ready_file)
         sender = run_netns_scenario(
             vm,
             NS_A,
@@ -761,5 +747,5 @@ def test_ipv6_destination_options_udp_ownership(phantun_module, vm, managed):
     finally:
         if receiver is not None:
             receiver.terminate()
-        vm.run(["rm", "-f", ready_file, stop_file], check=False)
+        vm.run(["rm", "-f", stop_file], check=False)
         cleanup_netns_topology(vm)

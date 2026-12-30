@@ -76,7 +76,6 @@ def assert_flow_recreated_after_local_topology_change(vm, change_steps, label, s
     )
 
     try:
-        time.sleep(0.2)
         first = run_netns_scenario(
             vm,
             NS_A,
@@ -166,7 +165,6 @@ def test_netns_ipv4_secondary_addresses_are_preserved_and_removed_flows_invalida
     )
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -390,7 +388,6 @@ def test_route_change_revalidates_cached_dst_without_rst(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         first = run_netns_scenario(
             vm,
             NS_A,

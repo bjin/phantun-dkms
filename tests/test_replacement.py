@@ -31,10 +31,7 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    spawn_ready_capture,
-    spawn_ready_recv_until_timeout,
     wait_for_flows_current,
-    wait_for_guest_ready_file,
     wait_for_stat_greater,
 )
 
@@ -170,9 +167,10 @@ def test_syn_isn_tie_break(phantun_module, vm, saturate_remote):
             (NS_B, NS_ADDR_B, dst_port, NS_ADDR_A, src_port),
         ]:
             captures.append(
-                spawn_ready_capture(
+                spawn_netns_scenario(
                     vm,
                     namespace,
+                    "capture_tcp_packet",
                     {
                         "bind_addr": addr,
                         "bind_port": port,
@@ -358,7 +356,6 @@ def test_late_collision_gets_full_responder_budget(phantun_module, vm):
         # Both delays live in the guest data plane, not host SSH sleeps.
         run_in_netns(vm, NS_B, ["tc", "qdisc", "add", "dev", VETH_B, "root", "netem", "delay", "2200ms"])
         initial = read_module_stats(vm)
-        ready_file = f"/tmp/phantun_late_collision_{uuid.uuid4().hex}.ready"
         peer = spawn_netns_scenario(
             vm,
             NS_B,
@@ -368,12 +365,10 @@ def test_late_collision_gets_full_responder_budget(phantun_module, vm):
                 "bind_port": peer_port,
                 "target_addr": NS_ADDR_A,
                 "target_port": src_port,
-                "ready_file": ready_file,
                 "reply": "late-peer-data",
                 "timeout_sec": 30,
             },
         )
-        wait_for_guest_ready_file(vm, ready_file)
         client = spawn_netns_scenario(
             vm,
             NS_A,
@@ -471,7 +466,6 @@ def test_established_bare_syn_replacement(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         client_result_1 = run_netns_scenario(
             vm,
             NS_A,
@@ -597,7 +591,6 @@ def test_replacement_protect_suppresses_initiator_bare_syn_then_expires(phantun_
             },
         ],
     )
-    server_ready_file = f"/tmp/phantun-replacement-protect-{uuid.uuid4().hex}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -607,12 +600,10 @@ def test_replacement_protect_suppresses_initiator_bare_syn_then_expires(phantun_
             "bind_port": dst_port,
             "count": 2,
             "timeout_sec": 20,
-            "ready_file": server_ready_file,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, server_ready_file)
         client_result_1 = run_netns_scenario(
             vm,
             NS_A,
@@ -719,9 +710,6 @@ def test_established_duplicate_current_generation_syn_dispatch(phantun_module, v
 
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
-    syn_ready = f"/tmp/phantun-capture-syn-{uuid.uuid4().hex}"
-    synack_ready = f"/tmp/phantun-capture-synack-{uuid.uuid4().hex}"
-    server_ready = f"/tmp/phantun-duplicate-syn-server-{uuid.uuid4().hex}"
     capture_syn = spawn_netns_scenario(
         vm,
         NS_B,
@@ -731,7 +719,6 @@ def test_established_duplicate_current_generation_syn_dispatch(phantun_module, v
             "bind_port": src_port,
             "target_addr": NS_ADDR_B,
             "target_port": dst_port,
-            "ready_file": syn_ready,
             "timeout_sec": 10,
         },
     )
@@ -744,7 +731,6 @@ def test_established_duplicate_current_generation_syn_dispatch(phantun_module, v
             "bind_port": dst_port,
             "target_addr": NS_ADDR_A,
             "target_port": src_port,
-            "ready_file": synack_ready,
             "timeout_sec": 10,
         },
     )
@@ -801,14 +787,10 @@ def test_established_duplicate_current_generation_syn_dispatch(phantun_module, v
             "bind_port": dst_port,
             "count": 1,
             "timeout_sec": 10,
-            "ready_file": server_ready,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, syn_ready, timeout=5)
-        wait_for_guest_ready_file(vm, synack_ready, timeout=5)
-        wait_for_guest_ready_file(vm, server_ready, timeout=5)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -897,7 +879,6 @@ def test_established_duplicate_current_generation_syn_dispatch(phantun_module, v
     finally:
         for process in (server, capture_syn, capture_synack):
             process.terminate()
-        vm.run(["rm", "-f", syn_ready, synack_ready, server_ready], check=False)
         initiator_probe.cleanup(vm)
         responder_probe.cleanup(vm)
         cleanup_netns_topology(vm)
@@ -921,8 +902,6 @@ def test_duplicate_synack_during_completion_does_not_rewind_sequence(phantun_mod
     dst_port = PORTS_B[0]
     payloads = ["race1", "race2", "race3", "race4"]
     remaining_payloads = payloads[1:]
-    synack_ready = f"/tmp/phantun-capture-synack-race-{uuid.uuid4().hex}"
-    server_ready = f"/tmp/phantun-echo-synack-race-{uuid.uuid4().hex}"
     capture_synack = spawn_netns_scenario(
         vm,
         NS_A,
@@ -932,7 +911,6 @@ def test_duplicate_synack_during_completion_does_not_rewind_sequence(phantun_mod
             "bind_port": dst_port,
             "target_addr": NS_ADDR_A,
             "target_port": src_port,
-            "ready_file": synack_ready,
             "timeout_sec": 15,
         },
     )
@@ -960,13 +938,10 @@ def test_duplicate_synack_during_completion_does_not_rewind_sequence(phantun_mod
             "bind_port": dst_port,
             "count": len(payloads),
             "timeout_sec": 20,
-            "ready_file": server_ready,
         },
     )
 
     try:
-        wait_for_guest_ready_file(vm, synack_ready, timeout=5)
-        wait_for_guest_ready_file(vm, server_ready, timeout=10)
         baseline_stats = read_module_stats(vm)
 
         first_client = run_netns_scenario(
@@ -1090,7 +1065,7 @@ def test_established_syn_fin_is_not_accepted_as_replacement(phantun_module, vm):
             },
         ],
     )
-    server = spawn_netns_scenario(
+    spawn_netns_scenario(
         vm,
         NS_B,
         "echo_server",
@@ -1103,7 +1078,6 @@ def test_established_syn_fin_is_not_accepted_as_replacement(phantun_module, vm):
     )
 
     try:
-        time.sleep(0.2)
         first = run_netns_scenario(
             vm,
             NS_A,
@@ -1180,7 +1154,7 @@ def test_established_invalid_syn_destroys_flow(phantun_module, vm):
             },
         ],
     )
-    server = spawn_netns_scenario(
+    spawn_netns_scenario(
         vm,
         NS_B,
         "echo_server",
@@ -1190,10 +1164,10 @@ def test_established_invalid_syn_destroys_flow(phantun_module, vm):
     baseline_stats = read_module_stats(vm)
 
     try:
-        time.sleep(0.2)
-        initial_syn_capture = spawn_ready_capture(
+        initial_syn_capture = spawn_netns_scenario(
             vm,
             NS_B,
+            "capture_tcp_packet",
             {
                 "bind_addr": NS_ADDR_A,
                 "bind_port": src_port,
@@ -1252,9 +1226,10 @@ def test_established_invalid_syn_destroys_flow(phantun_module, vm):
                 f"before={baseline_stats!r} after={stats_after_teardown!r}"
             )
 
-        reopen_syn_capture = spawn_ready_capture(
+        reopen_syn_capture = spawn_netns_scenario(
             vm,
             NS_B,
+            "capture_tcp_packet",
             {
                 "bind_addr": NS_ADDR_A,
                 "bind_port": src_port,
@@ -1349,7 +1324,6 @@ def test_replacement_quarantine_drops_delayed_old_generation_packet(phantun_modu
     )
 
     try:
-        time.sleep(0.2)
         client_result_1 = run_netns_scenario(
             vm,
             NS_A,
@@ -1511,7 +1485,6 @@ def test_replacement_quarantine_drops_half_space_old_generation_packet(phantun_m
     synack_drop_probe = None
 
     try:
-        time.sleep(0.2)
         client_result = run_netns_scenario(
             vm,
             NS_A,
@@ -1743,7 +1716,6 @@ def test_retired_record_cache_evicts_under_tuple_churn(phantun_module, vm):
                 "timeout_sec": 30,
             },
         )
-        time.sleep(0.2)
         client = run_netns_scenario(
             vm,
             NS_A,
@@ -1826,9 +1798,10 @@ def test_reordered_half_open_syn_allows_useful_retry(phantun_module, vm, useful_
     }
 
     def capture_reply(flags, **fields):
-        return spawn_ready_capture(
+        return spawn_netns_scenario(
             vm,
             NS_B,
+            "capture_tcp_packet",
             {
                 "bind_addr": NS_ADDR_B,
                 "bind_port": dst_port,
@@ -1879,9 +1852,10 @@ def test_reordered_half_open_syn_allows_useful_retry(phantun_module, vm, useful_
         inject(flags="syn", seq=useful_seq)
         assert finish_capture(capture)["seq"] == current["seq"]
 
-        receiver = spawn_ready_recv_until_timeout(
+        receiver = spawn_netns_scenario(
             vm,
             NS_B,
+            "recv_until_timeout",
             {
                 "bind_addr": NS_ADDR_B,
                 "bind_port": dst_port,

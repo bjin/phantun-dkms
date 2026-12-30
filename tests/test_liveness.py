@@ -36,8 +36,7 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    spawn_ready_capture,
-    wait_for_guest_ready_file,
+    wait_for_guest_file,
     wait_for_stat_greater,
     write_guest_text,
 )
@@ -72,7 +71,6 @@ def test_liveness_timeout_recovers(phantun_module, vm):
     keepalive_probe = None
     drop_probe = None
     try:
-        time.sleep(0.2)
         client_result_1 = run_netns_scenario(
             vm,
             NS_A,
@@ -224,7 +222,6 @@ def test_liveness_reinitiates_flow_with_queued_packet(phantun_module, vm):
         recovered = read_module_stats(vm)
         assert recovered["rst_sent"] == initial_stats["rst_sent"]
         assert recovered["handshake_retries_exhausted"] == initial_stats["handshake_retries_exhausted"]
-        ready = f"/tmp/phantun-queued-recovery-{uuid.uuid4().hex}"
         server = spawn_netns_scenario(
             vm,
             NS_B,
@@ -234,10 +231,8 @@ def test_liveness_reinitiates_flow_with_queued_packet(phantun_module, vm):
                 "bind_port": dst_port,
                 "count": 1,
                 "timeout_sec": 20,
-                "ready_file": ready,
             },
         )
-        wait_for_guest_ready_file(vm, ready)
         probe_b.cleanup(vm)
         probe_b = None
         result = client.communicate(timeout=20)
@@ -266,7 +261,6 @@ def test_netns_recent_bidirectional_payload_suppresses_idle_ack(phantun_module, 
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     prefix = f"/tmp/phantun_ack_suppress_{uuid.uuid4().hex}"
-    server_ready = f"{prefix}_server_ready"
     first_received = f"{prefix}_first_received"
     send_reply = f"{prefix}_send_reply"
     immediate_received = f"{prefix}_immediate_received"
@@ -291,7 +285,6 @@ def test_netns_recent_bidirectional_payload_suppresses_idle_ack(phantun_module, 
                 "bind_addr": NS_ADDR_B,
                 "bind_port": dst_port,
                 "timeout_sec": 20,
-                "ready_file": server_ready,
                 "first_received_file": first_received,
                 "send_reply_file": send_reply,
                 "immediate_received_file": immediate_received,
@@ -300,7 +293,6 @@ def test_netns_recent_bidirectional_payload_suppresses_idle_ack(phantun_module, 
                 "reply_payload": "reply",
             },
         )
-        wait_for_guest_ready_file(vm, server_ready, timeout=5)
 
         pure_before = ack_probe.packets(vm, "pure_ipv4_ack")
         stats_before = read_module_stats(vm)
@@ -321,7 +313,7 @@ def test_netns_recent_bidirectional_payload_suppresses_idle_ack(phantun_module, 
             },
         )
 
-        wait_for_guest_ready_file(vm, first_received, timeout=10)
+        wait_for_guest_file(vm, first_received, timeout=10)
         deadline = time.time() + 5
         while time.time() < deadline:
             pure_after_receive_only = ack_probe.packets(vm, "pure_ipv4_ack")
@@ -339,7 +331,7 @@ def test_netns_recent_bidirectional_payload_suppresses_idle_ack(phantun_module, 
             )
 
         write_guest_text(vm, send_reply, "ready\n")
-        wait_for_guest_ready_file(vm, immediate_received, timeout=10)
+        wait_for_guest_file(vm, immediate_received, timeout=10)
         deadline = time.time() + 5
         while time.time() < deadline:
             stats_after_immediate = read_module_stats(vm)
@@ -398,7 +390,6 @@ def test_netns_recent_bidirectional_payload_suppresses_idle_ack(phantun_module, 
 
 @contextmanager
 def _liveness_echo_pair(vm, addr_a=NS_ADDR_A, addr_b=NS_ADDR_B, echo_count=100000, count=100000):
-    ready = f"/tmp/phantun-liveness-{uuid.uuid4().hex}"
     server = spawn_netns_scenario(
         vm,
         NS_B,
@@ -408,7 +399,6 @@ def _liveness_echo_pair(vm, addr_a=NS_ADDR_A, addr_b=NS_ADDR_B, echo_count=10000
             "bind_port": PORTS_B[0],
             "count": count,
             "timeout_sec": 60,
-            "ready_file": ready,
             "echo_count": echo_count,
         },
     )
@@ -419,7 +409,6 @@ def _liveness_echo_pair(vm, addr_a=NS_ADDR_A, addr_b=NS_ADDR_B, echo_count=10000
         "target_port": PORTS_B[0],
     }
     try:
-        wait_for_guest_ready_file(vm, ready)
         result = run_netns_scenario(vm, NS_A, "echo_client", {**client, "payloads": ["open"]})
         assert_completed(result, "liveness initial echo")
         assert parse_guest_json(result.stdout, "initial echo")["echoed"] == ["open"]
@@ -593,9 +582,10 @@ def test_keepalive_output_failures_are_paced_despite_continuing_rx(phantun_modul
         pytest.skip("nft is not available in the guest")
     load_managed_module(phantun_module, keepalive_interval_sec=1, keepalive_misses=20)
     ensure_netns_topology(vm)
-    capture = spawn_ready_capture(
+    capture = spawn_netns_scenario(
         vm,
         NS_A,
+        "capture_tcp_packet",
         {
             "bind_addr": NS_ADDR_B,
             "bind_port": PORTS_B[0],
@@ -607,7 +597,7 @@ def test_keepalive_output_failures_are_paced_despite_continuing_rx(phantun_modul
     probe = None
     sender = None
     prefix = f"/tmp/phantun-liveness-rx-{uuid.uuid4().hex}"
-    sender_ready, sender_stop = f"{prefix}-ready", f"{prefix}-stop"
+    sender_stop = f"{prefix}-stop"
     try:
         with _liveness_echo_pair(vm):
             captured = capture.communicate(timeout=10)
@@ -638,9 +628,8 @@ def test_keepalive_output_failures_are_paced_despite_continuing_rx(phantun_modul
                 vm,
                 NS_B,
                 "send_tcp_packets",
-                {"packets": [ack] * 600, "delay_ms": 100, "ready_file": sender_ready, "stop_file": sender_stop},
+                {"packets": [ack] * 600, "delay_ms": 100, "stop_file": sender_stop},
             )
-            wait_for_guest_ready_file(vm, sender_ready)
             observed = _liveness_window(vm, probe, duration_sec=5.5)
             write_guest_text(vm, sender_stop, "stop\n")
             sent = sender.communicate(timeout=10)
