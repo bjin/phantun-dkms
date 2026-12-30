@@ -86,9 +86,10 @@ def pick_ssh_port():
 class VM:
     def __init__(self, kernel_set_str, session_log_dir):
         self.kernel_set_str = kernel_set_str
-        # Each VM of a multi-kernel run keeps its own logs.
+        # Each VM of a multi-kernel run keeps its own logs. Options that reorder
+        # tests, such as --failed-first, can start the same kernel twice.
         self.log_dir = Path(session_log_dir) / kernel_set_str
-        self.log_dir.mkdir()
+        self.log_dir.mkdir(exist_ok=True)
         self.proc = None
         self.dmesg_proc = None
         self.base_ssh_cmd = []
@@ -101,7 +102,8 @@ class VM:
 
     @property
     def agent(self):
-        if self._agent is None:
+        # After a timeout the agent is gone; that must not fail the next tests.
+        if self._agent is None or self._agent.proc.poll() is not None:
             self._agent = GuestAgent(self)
         return self._agent
 
@@ -112,9 +114,11 @@ class VM:
                 process.kill()
             process.wait()
         self.spawned.clear()
-        self.agent.call("reset", keep=log.id)
-        self.run("ip netns list | cut -d' ' -f1 | xargs -r -n1 ip netns del")
-        self.run("test ! -d /sys/module/phantun || modprobe -r phantun")
+        try:
+            self.agent.call("reset", keep=log.id)
+        finally:
+            self.run("ip netns list | cut -d' ' -f1 | xargs -r -n1 ip netns del")
+            self.run("test ! -d /sys/module/phantun || modprobe -r phantun")
 
     def run(self, cmd, check=True, timeout=300, **kwargs):
         if isinstance(cmd, list):
@@ -191,7 +195,7 @@ class VM:
             cmd.append(f"--overlay-rwdir=/lib/modules/{self.kernel_ver}={host_mod_dir}")
 
         vng_log_path = self.log_dir / "vng.log"
-        self.vng_log = open(vng_log_path, "w")
+        self.vng_log = open(vng_log_path, "a")
         # Keep virtme-ng and OpenSSH socket paths short even when TMPDIR points
         # at a long nested CI work directory.
         runtime_tmpdir = Path(os.environ.get("TMPDIR", "/tmp"))
@@ -288,7 +292,7 @@ class VM:
 
         # Start dmesg collector
         self.dmesg_file_path = self.log_dir / "dmesg.log"
-        self.dmesg_file = open(self.dmesg_file_path, "w")
+        self.dmesg_file = open(self.dmesg_file_path, "a")
         self.dmesg_proc = subprocess.Popen(
             self.base_ssh_cmd + [f"{self.guest_env}dmesg -w"],
             stdout=self.dmesg_file,
@@ -336,7 +340,8 @@ def session_log_dir():
 # test time out.
 KERNEL_PROBLEM = re.compile(
     r"\bBUG\b(?!: (soft|workqueue) lockup)|WARNING:|Oops|UBSAN|general protection|Kernel panic"
-    r"|page allocation failure|unregister_netdevice: waiting|\[phantun\]"
+    r"|page allocation failure|unregister_netdevice: waiting|hw csum failure|Dead loop on virtual device"
+    r"|\[phantun\]"
 )
 # Reported by test_kernel_reports_no_deprecated_interfaces instead of by every test.
 DEPRECATED_INTERFACE = re.compile(r"\[phantun\].*deprecated")

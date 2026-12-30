@@ -151,7 +151,9 @@ class RawPeer:
             packet = frame.encode("latin-1")[14:]
             echo = wire.parse_echo_reply(packet)
             if echo is not None:
-                self.last_echo = echo[1]
+                # Every peer on this device captures the replies to all pings.
+                if echo[0] == self.tap:
+                    self.last_echo = echo[1]
                 continue
             segment = wire.parse_tcp(packet, stamp)
             if segment is None:

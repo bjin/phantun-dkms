@@ -55,8 +55,8 @@ def pseudo_header(src, dst, protocol, length):
 
 
 def _corrupt(value):
-    # 0xFFFF and 0 are the same one's-complement value, so avoid landing on 0.
-    return (value ^ 0xFFFF) or 1
+    # Not by inverting all bits: 0 and 0xFFFF are the same one's-complement value.
+    return value ^ 1
 
 
 def build_ip(src, dst, protocol, body, *, tos=0, ip_id=0, frag_off=0, ttl=64, corrupt_checksum=False):

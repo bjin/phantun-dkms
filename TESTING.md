@@ -5,6 +5,7 @@ The integration tests use `pytest` and `virtme-ng` (vng). `virtme-ng` boots a QE
 ## Prerequisites
 
 - `virtme-ng` and `dkms` installed on the host.
+- Python 3.12 or newer (`os.setns()`).
 - `nft`, `ip`, `tc` and `ping`. The guest uses the host's root filesystem, so these come from the host. The run aborts without the first three.
 - `wg` (optional). Without it, the WireGuard tests are skipped.
 - `dpkg-deb` (for `prepare-kernels.py` to extract kernels).
@@ -81,6 +82,11 @@ pytest --kernel host --kernel v6.19.1
 
 ### Several sessions at once
 Every session boots its own VM on its own SSH port and writes its own logs, so independent `pytest` commands can run side by side, e.g. one per kernel or per group of test files. Each VM needs up to 4G of RAM.
+
+With `pytest-xdist` installed, one command spreads the suite over several VMs:
+```bash
+pytest -n 4 --dist worksteal
+```
 
 ### Debugging
 To see real-time output (including module load logs and VM setup):

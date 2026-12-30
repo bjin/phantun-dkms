@@ -17,7 +17,7 @@ class GuestAgent:
     """Runs one request at a time in the guest; see tests/guest/agent.py for them."""
 
     def __init__(self, vm):
-        self.log = open(vm.log_dir / "agent.log", "w")
+        self.log = open(vm.log_dir / "agent.log", "a")
         self.proc = subprocess.Popen(
             vm.base_ssh_cmd + [f"{vm.guest_env}exec python3 {shlex.quote(AGENT)}"],
             stdin=subprocess.PIPE,
