@@ -304,11 +304,10 @@ void pht_flow_detach(struct pht_flow *flow);
 
 void pht_flow_get(struct pht_flow *flow);
 void pht_flow_put(struct pht_flow *flow);
-int pht_flow_emit_established_payload(struct pht_flow *flow, struct net *net,
-                                      const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                      const struct sk_buff *src, unsigned int payload_offset,
-                                      size_t payload_len, const struct pht_tx_meta *meta,
-                                      int *out_ifindex);
+int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
+                                      u32 seq, u32 ack, const struct sk_buff *src,
+                                      unsigned int payload_offset, size_t payload_len,
+                                      const struct pht_tx_meta *meta, int *out_ifindex);
 void pht_flow_touch_inbound(struct pht_flow *flow);
 
 /* Caller holds flow->lock; both liveness clocks describe the same RX event. */

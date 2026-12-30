@@ -53,6 +53,11 @@ static void phantun_account_udp_translation_failure(void) {
     pht_stats_inc(PHT_STAT_UDP_TRANSLATION_FAILED_DROPPED);
 }
 
+static void phantun_account_udp_oversized(void) {
+    pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
+    pht_stats_inc(PHT_STAT_OVERSIZED_PAYLOADS_DROPPED);
+}
+
 static bool phantun_io_error_is_transient(int ret) {
     return ret == NET_XMIT_DROP || ret == -ENOBUFS || ret == -ENOMEM || ret == -EMSGSIZE;
 }
@@ -554,30 +559,42 @@ static bool phantun_response_enabled(void) {
     return phantun_request_enabled() && phantun_cfg.handshake_response_len > 0;
 }
 
-/* Returns 0 for a successful emit, a stale-generation drop, or a transient
- * local I/O drop where the UDP skb is intentionally consumed. In-flight
- * -EMSGSIZE is consumed as a per-packet oversized drop. Any other error owns
- * terminal established-send teardown before returning.
+/* Outcome of handing one UDP datagram to an established generation. Callers do
+ * no accounting. Whoever owns the UDP skb consumes it after EMITTED and frees it
+ * as a drop otherwise.
  */
-static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
-                                        const struct pht_l4_view *view, const struct sk_buff *skb,
-                                        const struct pht_tx_meta *meta, struct net *net,
-                                        bool persist_meta, bool send_rst_on_fatal_failure,
-                                        bool *emitted_payload) {
+enum phantun_send_result {
+    PHT_SEND_EMITTED,
+    /* Nothing was emitted, and this call did not end the generation: there was
+     * no datagram, it was oversized, local output was under transient pressure,
+     * or the generation had already gone away.
+     */
+    PHT_SEND_DROPPED,
+    /* The datagram could not be translated or sent, for a reason that is not
+     * transient. The flow has been removed.
+     */
+    PHT_SEND_FATAL,
+};
+
+/* @immediate means LOCAL_OUT is sending its current datagram rather than
+ * replaying a queued one. Only then does @meta become the flow's local_tx_meta,
+ * and only then is a fatal failure reported to the peer with a RST.
+ */
+static enum phantun_send_result
+phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
+                             const struct pht_l4_view *view, const struct sk_buff *skb,
+                             const struct pht_tx_meta *meta, bool immediate) {
     u32 local_seq_window_start;
-    bool fatal_failure = false;
+    bool stale_generation;
+    bool transient_failure;
     u32 seq;
     u32 ack;
     int ifindex;
     int ret;
 
-    if (emitted_payload)
-        *emitted_payload = false;
-
     if (view->payload_len > pht_fake_tcp_max_payload_len(view->family)) {
-        pht_stats_inc(PHT_STAT_OVERSIZED_PAYLOADS_DROPPED);
-        pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
-        return -EMSGSIZE;
+        phantun_account_udp_oversized();
+        return PHT_SEND_DROPPED;
     }
 
     /* Reserve sequence space before emitting so concurrent local senders stay
@@ -595,9 +612,9 @@ static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_
     if (flow->state != PHT_FLOW_STATE_ESTABLISHED) {
         spin_unlock_bh(&flow->lock);
         spin_unlock_bh(&flow->tx_lock);
-        return 0;
+        return PHT_SEND_DROPPED;
     }
-    if (persist_meta)
+    if (immediate)
         flow->local_tx_meta = *meta;
     seq = flow->seq;
     ack = flow->ack;
@@ -606,7 +623,7 @@ static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_
     phantun_flow_refresh_local_seq_window_locked(flow);
     spin_unlock_bh(&flow->lock);
 
-    ret = pht_flow_emit_established_payload(flow, net, ep, seq, ack, skb, view->payload_offset,
+    ret = pht_flow_emit_established_payload(flow, ep, seq, ack, skb, view->payload_offset,
                                             view->payload_len, meta, &ifindex);
     if (!ret) {
         spin_lock_bh(&flow->lock);
@@ -614,53 +631,47 @@ static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_
             flow->last_activity_jiffies = jiffies;
             flow->last_established_payload_tx_jiffies = get_jiffies_64();
             flow->egress_ifindex = ifindex;
-            if (persist_meta)
-                flow->local_tx_meta = *meta;
         }
         spin_unlock_bh(&flow->lock);
-        if (emitted_payload)
-            *emitted_payload = true;
-    } else {
-        bool stale_generation = ret == -EAGAIN;
-        bool transient_failure = phantun_io_error_is_transient(ret);
-
-        spin_lock_bh(&flow->lock);
-        if (!transient_failure && flow->state == PHT_FLOW_STATE_ESTABLISHED &&
-            flow->seq == seq + view->payload_len) {
-            flow->seq = seq;
-            flow->local_seq_window_start = local_seq_window_start;
-        }
-        if (!stale_generation && !transient_failure) {
-            flow->state = PHT_FLOW_STATE_DEAD;
-            fatal_failure = true;
-        }
-        spin_unlock_bh(&flow->lock);
-        /* -EAGAIN is the emit helper's generation guard: the flow stopped
-         * matching this packet while the skb/dst was being prepared. Transient
-         * queue/memory pressure and path-MTU refusal consume only this UDP
-         * payload; the established generation remains live and later packets
-         * continue in sequence.
-         */
-        if (stale_generation) {
-            ret = 0;
-        } else if (ret == -EMSGSIZE) {
-            pht_stats_inc(PHT_STAT_OVERSIZED_PAYLOADS_DROPPED);
-            pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
-            ret = 0;
-        } else if (transient_failure) {
-            phantun_account_udp_translation_failure();
-            ret = 0;
-        }
+        spin_unlock_bh(&flow->tx_lock);
+        return PHT_SEND_EMITTED;
     }
+
+    /* -EAGAIN is the emit helper's generation guard: the flow stopped matching
+     * this packet while the skb/dst was being prepared. Transient queue/memory
+     * pressure and path-MTU refusal consume only this UDP payload; the
+     * established generation remains live and later packets continue in
+     * sequence. Anything else is fatal to the generation.
+     */
+    stale_generation = ret == -EAGAIN;
+    transient_failure = phantun_io_error_is_transient(ret);
+
+    spin_lock_bh(&flow->lock);
+    if (!transient_failure && flow->state == PHT_FLOW_STATE_ESTABLISHED &&
+        flow->seq == seq + view->payload_len) {
+        flow->seq = seq;
+        flow->local_seq_window_start = local_seq_window_start;
+    }
+    if (!stale_generation && !transient_failure)
+        flow->state = PHT_FLOW_STATE_DEAD;
+    spin_unlock_bh(&flow->lock);
     spin_unlock_bh(&flow->tx_lock);
 
-    if (fatal_failure) {
-        if (send_rst_on_fatal_failure)
-            pht_flow_send_control(flow, PHT_CONTROL_SEND_FAILURE_RST, NULL);
-        pht_flow_remove(flow);
+    if (stale_generation)
+        return PHT_SEND_DROPPED;
+    if (ret == -EMSGSIZE) {
+        phantun_account_udp_oversized();
+        return PHT_SEND_DROPPED;
     }
+    phantun_account_udp_translation_failure();
+    if (transient_failure)
+        return PHT_SEND_DROPPED;
 
-    return ret;
+    pht_pr_warn_rl("failed to emit fake-TCP payload for established flow: %d\n", ret);
+    if (immediate)
+        pht_flow_send_control(flow, PHT_CONTROL_SEND_FAILURE_RST, NULL);
+    pht_flow_remove(flow);
+    return PHT_SEND_FATAL;
 }
 
 static int phantun_send_rstack(struct net *net, const struct pht_endpoint_pair *ep,
@@ -679,65 +690,48 @@ static int phantun_send_rstack(struct net *net, const struct pht_endpoint_pair *
     return ret;
 }
 
-static int phantun_flush_queued_udp(struct pht_flow *flow, struct net *net, bool *emitted_payload) {
+/* Send the datagram queued during the handshake, if any. The flow is already
+ * established, so nothing can be queued behind it.
+ */
+static enum phantun_send_result phantun_flush_queued_udp(struct pht_flow *flow) {
+    enum phantun_send_result result;
     struct sk_buff *queued_skb;
     struct pht_l4_view qview;
     struct pht_endpoint_pair qep;
     struct pht_tx_meta meta;
-    bool payload_emitted = false;
     int ret;
-
-    if (emitted_payload)
-        *emitted_payload = false;
 
     queued_skb = pht_flow_take_queued_skb(flow, &meta);
     if (!queued_skb)
-        return 0;
+        return PHT_SEND_DROPPED;
 
     ret = phantun_parse_udp_skb(queued_skb, &qview);
     if (ret) {
         phantun_account_udp_translation_failure();
+        pht_pr_warn_rl("failed to parse queued UDP datagram: %d\n", ret);
         kfree_skb(queued_skb);
-        return ret;
+        pht_flow_remove(flow);
+        return PHT_SEND_FATAL;
     }
 
     if (!qview.payload_len) {
         pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
         kfree_skb(queued_skb);
-        return 0;
+        return PHT_SEND_DROPPED;
     }
 
     phantun_fill_udp_endpoint_pair(&qview, &qep);
     qep.scope_ifindex = flow->endpoints.scope_ifindex;
-    ret = phantun_send_established_udp(flow, &qep, &qview, queued_skb, &meta, net, false, false,
-                                       &payload_emitted);
-    if (ret && ret != -EMSGSIZE) {
-        phantun_account_udp_translation_failure();
-        kfree_skb(queued_skb);
-        return ret;
-    }
-
-    if (payload_emitted && emitted_payload)
-        *emitted_payload = true;
+    result = phantun_send_established_udp(flow, &qep, &qview, queued_skb, &meta, false);
 
     /* The payload left the box as fake TCP; freeing the original UDP skb is
      * consumption, not a drop, so keep it out of drop monitors.
      */
-    if (payload_emitted)
+    if (result == PHT_SEND_EMITTED)
         consume_skb(queued_skb);
     else
         kfree_skb(queued_skb);
-    return 0;
-}
-
-static void phantun_discard_queued_udp_translation_failure(struct pht_flow *flow) {
-    struct sk_buff *queued_skb = pht_flow_take_queued_skb(flow, NULL);
-
-    if (!queued_skb)
-        return;
-
-    phantun_account_udp_translation_failure();
-    kfree_skb(queued_skb);
+    return result;
 }
 
 static int phantun_reinject_inbound_payload(const struct pht_endpoint_pair *ep,
@@ -983,20 +977,13 @@ static struct sk_buff *phantun_local_out_live_flow(const struct phantun_local_ou
                                                    struct pht_flow *flow, struct sk_buff *skb,
                                                    enum pht_flow_state state_now) {
     enum pht_flow_queue_result queued;
-    bool payload_emitted = false;
-    int ret;
 
     if (state_now == PHT_FLOW_STATE_ESTABLISHED) {
-        ret = phantun_send_established_udp(flow, &ctx->ep, &ctx->view, skb, &ctx->tx_meta, ctx->net,
-                                           true, true, &payload_emitted);
-        if (ret && ret != -EMSGSIZE) {
-            phantun_account_udp_translation_failure();
-            pht_pr_warn_rl("failed to emit fake-TCP payload for established flow: %d\n", ret);
-        }
         /* Freeing the original UDP skb after its payload was emitted as
          * fake TCP is consumption, not a drop.
          */
-        if (payload_emitted)
+        if (phantun_send_established_udp(flow, &ctx->ep, &ctx->view, skb, &ctx->tx_meta, true) ==
+            PHT_SEND_EMITTED)
             consume_skb(skb);
         else
             kfree_skb(skb);
@@ -1360,22 +1347,6 @@ static void phantun_pre_routing_send_rstack(const struct phantun_pre_routing_ctx
         pht_pr_warn_rl("failed to emit RST|ACK for %s: %d\n", what, ret);
 }
 
-/* Flush the flow's queued local UDP datagram. On failure, drop anything queued
- * since the flush took its skb and end the generation; returns false then.
- */
-static bool phantun_pre_routing_flush_queue(const struct phantun_pre_routing_ctx *ctx,
-                                            struct pht_flow *flow) {
-    int ret = phantun_flush_queued_udp(flow, ctx->net, NULL);
-
-    if (!ret)
-        return true;
-
-    phantun_discard_queued_udp_translation_failure(flow);
-    pht_pr_warn_rl("failed to flush responder queue: %d\n", ret);
-    pht_flow_remove(flow);
-    return false;
-}
-
 /* Execute a committed RX decision without holding flow->lock. A concurrent
  * sender can make the immediate application-data ACK unnecessary.
  */
@@ -1599,7 +1570,6 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
         .reserve_one_shot_shaping_rx = phantun_response_enabled(),
     };
     enum pht_flow_complete_result complete;
-    bool flushed_payload = false;
     int ret;
 
     complete = pht_flow_complete_handshake(flow, &complete_args, NULL);
@@ -1624,14 +1594,12 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
         }
     }
 
-    ret = phantun_flush_queued_udp(flow, ctx->net, &flushed_payload);
-    if (!ret && !phantun_request_enabled() && !flushed_payload) {
-        ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, &ctx->tx_meta);
-        if (phantun_io_error_is_transient(ret))
-            ret = 0;
-    }
-    if (ret) {
-        phantun_discard_queued_udp_translation_failure(flow);
+    /* An emitted payload carried the final ACK; a fatal failure ended the flow. */
+    if (phantun_flush_queued_udp(flow) != PHT_SEND_DROPPED || phantun_request_enabled())
+        return;
+
+    ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, &ctx->tx_meta);
+    if (ret && !phantun_io_error_is_transient(ret)) {
         pht_pr_warn_rl("failed to finalize initiator open: %d\n", ret);
         pht_flow_remove(flow);
     }
@@ -1767,7 +1735,7 @@ phantun_pre_routing_complete_responder(const struct phantun_pre_routing_ctx *ctx
     /* This is the only responder queue flush: stale LOCAL_OUT snapshots retry
      * rather than enqueue after this point.
      */
-    if (!phantun_pre_routing_flush_queue(ctx, flow))
+    if (phantun_flush_queued_udp(flow) == PHT_SEND_FATAL)
         return;
 
     if (ctx->view.payload_len == 0)

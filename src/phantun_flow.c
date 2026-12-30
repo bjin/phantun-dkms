@@ -824,23 +824,24 @@ static bool pht_flow_tx_cache_generation_matches_locked(const struct pht_flow *f
            pht_flow_tx_cache_key_matches_flow_locked(flow, key);
 }
 
-int pht_flow_emit_established_payload(struct pht_flow *flow, struct net *net,
-                                      const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                      const struct sk_buff *src, unsigned int payload_offset,
-                                      size_t payload_len, const struct pht_tx_meta *meta,
-                                      int *out_ifindex) {
+int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
+                                      u32 seq, u32 ack, const struct sk_buff *src,
+                                      unsigned int payload_offset, size_t payload_len,
+                                      const struct pht_tx_meta *meta, int *out_ifindex) {
     struct pht_tx_route_result route;
     struct pht_tx_route_key key;
     struct dst_entry *old_dst = NULL;
     struct dst_entry *send_dst;
     struct sk_buff *skb;
+    struct net *net;
     int ifindex = 0;
     int ret;
 
     if (out_ifindex)
         *out_ifindex = 0;
-    if (!flow || !net || !ep)
+    if (!flow || !ep)
         return -EINVAL;
+    net = flow->table->net;
 
     ret = pht_prepare_fake_tcp_ack_payload_from_skb(ep, seq, ack, src, payload_offset, payload_len,
                                                     meta, &skb);
