@@ -48,23 +48,27 @@ jobs:
       fail-fast: false
       matrix:
         kernel:
-          - v5.10.251
-          - v5.15.201
-          - v6.1.167
+          - v5.10.276
+          - v5.15.227
+          - v6.1.196
           - v6.8.12
-          - v6.12.80
+          - v6.12.123
           - v6.14.11
           - v6.17.12
-          - v6.18.21
-          - v7.2.6
-          - v7.3-rc3
+          - v6.18.71
+          - v7.2.15
+          - v7.3.11
+          - v7.4
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
+          # Kernels built with gcc 16 have headers that older gcc cannot compile,
+          # and Ubuntu 24.04 does not package gcc 16.
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y dkms build-essential autoconf automake make \
-            qemu-system-x86 virtiofsd python3-pytest linux-headers-generic pipx gcc-14 wireguard-tools
+            qemu-system-x86 virtiofsd python3-pytest linux-headers-generic pipx gcc-14 gcc-16 wireguard-tools
           pipx install virtme-ng
       - name: Cache Kernel
         uses: actions/cache@v4

@@ -13,7 +13,7 @@ def header_warning_demotions(vm, build_dir, kdir):
 
     The harness builds against each Ubuntu mainline kernel with the host gcc
     aliased to the gcc-N its Makefile names (see VM.start), so headers can warn
-    under a compiler they were never built with: CI's gcc-14 ignores the
+    under a compiler they were never built with: gcc-14, say, ignores the
     __counted_by attribute that gcc-15-built kernels enable and warns in every
     translation unit. A CONFIG_WERROR kernel is warning-free with its own
     compiler, so only warnings from probe code may turn into errors here.
