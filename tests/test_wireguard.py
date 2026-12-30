@@ -14,13 +14,15 @@ from helpers import (
     NS_ADDR_A,
     NS_ADDR_B,
     NS_B,
-    NetnsNftProbe,
     VETH_B,
     assert_completed,
     cleanup_netns_topology,
     ensure_netns_topology,
     make_netns_output_probe,
     make_netns_tcp_payload_probe,
+    make_nft_probe,
+    match_flags,
+    match_tuple,
     parse_guest_json,
     probe_comment,
     read_module_stat,
@@ -70,23 +72,11 @@ def require_timewait_skb_owner(vm):
 
 
 def make_timewait_ack_probe(vm):
-    table_name = f"phantun_tw_ack_{uuid.uuid4().hex[:8]}"
     comment = "timewait_ack"
-    first_port = TIMEWAIT_CLIENT_PORTS[0]
-    last_port = TIMEWAIT_CLIENT_PORTS[-1]
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        f"nft 'add chain inet {table_name} input {{ type filter hook input priority 0; policy accept; }}'",
-        (
-            f"nft 'add rule inet {table_name} input "
-            f'iifname "wg0" ip saddr {WG_PEER_A} ip daddr {WG_PEER_B} '
-            f"tcp sport {first_port}-{last_port} tcp dport {TIMEWAIT_SERVER_PORT} "
-            f'tcp flags & (fin|syn|rst|ack) == ack counter accept comment "{comment}"\''
-        ),
-    ]
-    run_in_netns(vm, NS_B, "\n".join(lines))
-    return NetnsNftProbe(NS_B, "inet", table_name, "input"), comment
+    client_ports = f"{TIMEWAIT_CLIENT_PORTS[0]}-{TIMEWAIT_CLIENT_PORTS[-1]}"
+    match = match_tuple("tcp", WG_PEER_A, client_ports, WG_PEER_B, TIMEWAIT_SERVER_PORT)
+    rules = [(comment, f'iifname "wg0" {match} {match_flags("ack")}', "accept")]
+    return make_nft_probe(vm, NS_B, "input", rules), comment
 
 
 def guest_keypair(vm):

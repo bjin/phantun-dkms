@@ -345,28 +345,33 @@ def cleanup_netns_topology(vm, namespaces=(NS_A, NS_B)):
 
 
 def ensure_netns_topology(vm, with_ipv6=False, namespace_delay_sec=0):
+    """Connect NS_A and NS_B with a veth pair. The guest_state fixture removes them."""
     cleanup_netns_topology(vm)
-
-    # One guest command controls relative namespace/GC initialization phases.
-    vm.run(f"ip netns add {NS_A} && sleep {namespace_delay_sec} && ip netns add {NS_B}")
-    vm.run(["ip", "link", "add", VETH_A, "type", "veth", "peer", "name", VETH_B])
-    vm.run(["ip", "link", "set", VETH_A, "netns", NS_A])
-    vm.run(["ip", "link", "set", VETH_B, "netns", NS_B])
-
-    run_in_netns(vm, NS_A, ["ip", "link", "set", "lo", "up"])
-    run_in_netns(vm, NS_B, ["ip", "link", "set", "lo", "up"])
-
-    run_in_netns(vm, NS_A, ["ip", "addr", "add", f"{NS_ADDR_A}/24", "dev", VETH_A])
-    run_in_netns(vm, NS_B, ["ip", "addr", "add", f"{NS_ADDR_B}/24", "dev", VETH_B])
-    run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "up"])
-    run_in_netns(vm, NS_B, ["ip", "link", "set", VETH_B, "up"])
-    run_in_netns(vm, NS_A, ["ip", "route", "add", f"{NS_ADDR_B}/32", "dev", VETH_A])
-    run_in_netns(vm, NS_B, ["ip", "route", "add", f"{NS_ADDR_A}/32", "dev", VETH_B])
-    if with_ipv6:
-        run_in_netns(vm, NS_A, ["ip", "-6", "addr", "add", f"{NS6_ADDR_A}/64", "dev", VETH_A, "nodad"])
-        run_in_netns(vm, NS_B, ["ip", "-6", "addr", "add", f"{NS6_ADDR_B}/64", "dev", VETH_B, "nodad"])
-        run_in_netns(vm, NS_A, ["ip", "-6", "route", "add", f"{NS6_ADDR_B}/128", "dev", VETH_A])
-        run_in_netns(vm, NS_B, ["ip", "-6", "route", "add", f"{NS6_ADDR_A}/128", "dev", VETH_B])
+    ends = (
+        (NS_A, VETH_A, NS_ADDR_A, NS6_ADDR_A, NS_ADDR_B, NS6_ADDR_B),
+        (NS_B, VETH_B, NS_ADDR_B, NS6_ADDR_B, NS_ADDR_A, NS6_ADDR_A),
+    )
+    # One guest command, so that the delay controls the phase between the
+    # namespaces' periodic work.
+    commands = [
+        "set -e",
+        f"ip netns add {NS_A}",
+        f"sleep {namespace_delay_sec}",
+        f"ip netns add {NS_B}",
+        f"ip link add {VETH_A} netns {NS_A} type veth peer name {VETH_B} netns {NS_B}",
+    ]
+    for namespace, device, addr, addr6, _, _ in ends:
+        commands.append(f"ip -n {namespace} link set lo up")
+        commands.append(f"ip -n {namespace} addr add {addr}/24 dev {device}")
+        commands.append(f"ip -n {namespace} link set {device} up")
+        if with_ipv6:
+            commands.append(f"ip -n {namespace} -6 addr add {addr6}/64 dev {device} nodad")
+    # A route needs the device up, and on veth that takes both ends.
+    for namespace, device, _, _, peer, peer6 in ends:
+        commands.append(f"ip -n {namespace} route add {peer}/32 dev {device}")
+        if with_ipv6:
+            commands.append(f"ip -n {namespace} -6 route add {peer6}/128 dev {device}")
+    vm.run("\n".join(commands))
 
 
 def netns_link_mac(vm, namespace, dev):
@@ -443,214 +448,96 @@ def run_ping_pong(vm, src_addr, dst_addr, src_port=None, dst_port=None):
     assert client_data.get("peer") == [dst_addr, dst_port]
 
 
-def nft_ip_prefix(addr):
-    return "ip6" if ":" in addr else "ip"
+# Before the module's PRE_ROUTING hook (-399) and before defragmentation (-400).
+NFT_PRIORITIES = {"prerouting": -500, "ingress": 0, "input": 0, "output": 0}
+
+
+def make_nft_probe(vm, namespace, hook, rules, *, device=None, priority=None, policy="accept"):
+    """Install a table with one chain and return its NetnsNftProbe.
+
+    Each rule is (comment, match, action). It counts what it matches; the comment
+    names the counter. The ingress hook is per device and sees packets before
+    everything but link-layer taps.
+    """
+    family = "netdev" if hook == "ingress" else "inet"
+    table = f"phantun_{hook}_{uuid.uuid4().hex[:8]}"
+    attach = f"{hook} device {device}" if device else hook
+    if priority is None:
+        priority = NFT_PRIORITIES[hook]
+    script = [
+        f"add table {family} {table}",
+        f"add chain {family} {table} {hook} " f"{{ type filter hook {attach} priority {priority}; policy {policy}; }}",
+    ]
+    for comment, match, action in rules:
+        script.append(f'add rule {family} {table} {hook} {match} counter {action} comment "{comment}"')
+    run_in_netns(vm, namespace, ["nft", "\n".join(script)])
+    return NetnsNftProbe(namespace, family, table, hook)
+
+
+def match_tuple(protocol, src_addr, src_port, dst_addr, dst_port):
+    ip = "ip6" if ":" in src_addr else "ip"
+    return f"{ip} saddr {src_addr} {ip} daddr {dst_addr} {protocol} sport {src_port} {protocol} dport {dst_port}"
+
+
+def match_flags(flags):
+    """PSH and URG are ignored."""
+    return f"tcp flags & (fin|syn|rst|ack) == {flags}"
+
+
+def match_tcp_payload(payload):
+    """Match segments whose payload starts with these bytes, assuming a 20-byte TCP header."""
+    payload = payload.encode() if isinstance(payload, str) else payload
+    chunks = [(offset, payload[offset : offset + 8]) for offset in range(0, len(payload), 8)]
+    return " ".join(f"@th,{160 + offset * 8},{len(chunk) * 8} 0x{chunk.hex()}" for offset, chunk in chunks)
+
+
+def _tcp_rules(rules, default_action):
+    """Translate rule dicts; flags_expr and payload are optional."""
+    for rule in rules:
+        match = match_tuple("tcp", rule["src_addr"], rule["src_port"], rule["dst_addr"], rule["dst_port"])
+        if "flags_expr" in rule:
+            match += " " + match_flags(rule["flags_expr"])
+        if "payload" in rule:
+            match += " " + match_tcp_payload(rule["payload"])
+        yield rule["comment"], match, rule.get("action", default_action)
 
 
 def make_netns_output_probe(vm, namespace, channels, udp_action="drop", tcp_action="accept"):
-    table_name = f"phantun_netns_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority 0; policy accept; }'"),
-    ]
-
-    for src_addr, src_port, dst_addr, dst_port in channels:
-        tag = flow_tag(src_addr, src_port, dst_addr, dst_port)
-        ip_prefix = nft_ip_prefix(src_addr)
-        lines.append(
-            f"nft add rule inet {table_name} output "
-            f"{ip_prefix} saddr {src_addr} {ip_prefix} daddr {dst_addr} "
-            f"udp sport {src_port} udp dport {dst_port} "
-            f'counter {udp_action} comment "udp_{tag}"'
-        )
-        lines.append(
-            f"nft add rule inet {table_name} output "
-            f"{ip_prefix} saddr {src_addr} {ip_prefix} daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            f'counter {tcp_action} comment "tcp_{tag}"'
-        )
-
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+    rules = []
+    for channel in channels:
+        rules.append((probe_comment("udp", *channel), match_tuple("udp", *channel), udp_action))
+        rules.append((probe_comment("tcp", *channel), match_tuple("tcp", *channel), tcp_action))
+    return make_nft_probe(vm, namespace, "output", rules)
 
 
 def make_netns_output_flag_probe(vm, namespace, rules):
-    table_name = f"phantun_out_flags_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority 0; policy accept; }'"),
-    ]
+    return make_nft_probe(vm, namespace, "output", _tcp_rules(rules, "accept"))
 
-    for rule in rules:
-        lines.append(
-            f"nft 'add rule inet {table_name} output "
-            f"{nft_ip_prefix(rule['src_addr'])} saddr {rule['src_addr']} "
-            f"{nft_ip_prefix(rule['dst_addr'])} daddr {rule['dst_addr']} "
-            f"tcp sport {rule['src_port']} tcp dport {rule['dst_port']} "
-            f"tcp flags & (fin|syn|rst|ack) == {rule['flags_expr']} "
-            f"counter {rule.get('action', 'accept')} comment \"{rule['comment']}\"'"
-        )
 
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+def make_netns_tcp_payload_probe(vm, namespace, rules):
+    return make_nft_probe(vm, namespace, "output", _tcp_rules(rules, "accept"))
 
 
 def make_netns_output_ipv4_pure_ack_probe(vm, namespace, src_addr, src_port, dst_addr, dst_port):
-    table_name = f"phantun_pure_ack_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority 0; policy accept; }'"),
-        (
-            f"nft 'add rule inet {table_name} output "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            "tcp flags & (fin|syn|rst|ack) == ack "
-            "ip length 40 "
-            'counter accept comment "pure_ipv4_ack"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+    match = match_tuple("tcp", src_addr, src_port, dst_addr, dst_port)
+    rules = [("pure_ipv4_ack", f"{match} {match_flags('ack')} ip length 40", "accept")]
+    return make_nft_probe(vm, namespace, "output", rules)
 
 
 def make_netns_prerouting_flag_drop_probe(vm, namespace, rules):
-    table_name = f"phantun_prerouting_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (
-            f"nft 'add chain inet {table_name} prerouting "
-            "{ type filter hook prerouting priority -500; policy accept; }'"
-        ),
-    ]
-
-    for rule in rules:
-        lines.append(
-            f"nft 'add rule inet {table_name} prerouting "
-            f"{nft_ip_prefix(rule['src_addr'])} saddr {rule['src_addr']} "
-            f"{nft_ip_prefix(rule['dst_addr'])} daddr {rule['dst_addr']} "
-            f"tcp sport {rule['src_port']} tcp dport {rule['dst_port']} "
-            f"tcp flags & (fin|syn|rst|ack) == {rule['flags_expr']} "
-            f"counter {rule.get('action', 'drop')} comment \"{rule['comment']}\"'"
-        )
-
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "prerouting")
+    return make_nft_probe(vm, namespace, "prerouting", _tcp_rules(rules, "drop"))
 
 
-def make_netns_ingress_drop_probe(vm, namespace, dev, rules):
-    table_name = f"phantun_in_drop_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table netdev {table_name} >/dev/null 2>&1 || true",
-        f"nft add table netdev {table_name}",
-        (
-            f"nft 'add chain netdev {table_name} ingress "
-            f"{{ type filter hook ingress device {dev} priority 0; policy accept; }}'"
-        ),
-    ]
-
-    for rule in rules:
-        lines.append(
-            f"nft 'add rule netdev {table_name} ingress "
-            f"ip saddr {rule['src_addr']} ip daddr {rule['dst_addr']} "
-            f"tcp sport {rule['src_port']} tcp dport {rule['dst_port']} "
-            f"counter drop comment \"{rule['comment']}\"'"
-        )
-
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "netdev", table_name, "ingress")
-
-
-def payload_bytes(payload):
-    if isinstance(payload, str):
-        return payload.encode()
-    return payload
-
-
-def tcp_payload_match_expr(payload):
-    chunks = []
-    payload = payload_bytes(payload)
-    for offset in range(0, len(payload), 8):
-        chunk = payload[offset : offset + 8]
-        chunks.append(f"@th,{160 + offset * 8},{len(chunk) * 8} 0x{chunk.hex()}")
-    return " ".join(chunks)
-
-
-def make_netns_tcp_payload_probe(vm, namespace, payload_rules):
-    table_name = f"phantun_payload_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority 0; policy accept; }'"),
-    ]
-
-    for rule in payload_rules:
-        payload_match = tcp_payload_match_expr(rule["payload"])
-        action = rule.get("action", "accept")
-        lines.append(
-            f"nft add rule inet {table_name} output "
-            f'ip saddr {rule["src_addr"]} ip daddr {rule["dst_addr"]} '
-            f'tcp sport {rule["src_port"]} tcp dport {rule["dst_port"]} '
-            f"{payload_match} "
-            f'counter {action} comment "{rule["comment"]}"'
-        )
-
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+def make_netns_ingress_drop_probe(vm, namespace, device, rules):
+    return make_nft_probe(vm, namespace, "ingress", _tcp_rules(rules, "drop"), device=device)
 
 
 def make_netns_ingress_flag_drop_probe(vm, namespace, device, rules):
-    table_name = f"phantun_ingress_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table netdev {table_name} >/dev/null 2>&1 || true",
-        f"nft add table netdev {table_name}",
-        (
-            f"nft 'add chain netdev {table_name} ingress "
-            f"{{ type filter hook ingress device {device} priority 0; policy accept; }}'"
-        ),
-    ]
-
-    for rule in rules:
-        lines.append(
-            f"nft 'add rule netdev {table_name} ingress "
-            f"{nft_ip_prefix(rule['src_addr'])} saddr {rule['src_addr']} "
-            f"{nft_ip_prefix(rule['dst_addr'])} daddr {rule['dst_addr']} "
-            f"tcp sport {rule['src_port']} tcp dport {rule['dst_port']} "
-            f"tcp flags & (fin|syn|rst|ack) == {rule['flags_expr']} "
-            f"counter {rule.get('action', 'drop')} comment \"{rule['comment']}\"'"
-        )
-
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "netdev", table_name, "ingress")
+    return make_nft_probe(vm, namespace, "ingress", _tcp_rules(rules, "drop"), device=device)
 
 
 def make_netns_ingress_payload_drop_probe(vm, namespace, device, rules):
-    table_name = f"phantun_ingress_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table netdev {table_name} >/dev/null 2>&1 || true",
-        f"nft add table netdev {table_name}",
-        (
-            f"nft 'add chain netdev {table_name} ingress "
-            f"{{ type filter hook ingress device {device} priority 0; policy accept; }}'"
-        ),
-    ]
-
-    for rule in rules:
-        payload_match = tcp_payload_match_expr(rule["payload"])
-        lines.append(
-            f"nft 'add rule netdev {table_name} ingress "
-            f"{nft_ip_prefix(rule['src_addr'])} saddr {rule['src_addr']} "
-            f"{nft_ip_prefix(rule['dst_addr'])} daddr {rule['dst_addr']} "
-            f"tcp sport {rule['src_port']} tcp dport {rule['dst_port']} "
-            f"{payload_match} "
-            f"counter {rule.get('action', 'drop')} comment \"{rule['comment']}\"'"
-        )
-
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "netdev", table_name, "ingress")
+    return make_nft_probe(vm, namespace, "ingress", _tcp_rules(rules, "drop"), device=device)
 
 
 def probe_comment(prefix, src_addr, src_port, dst_addr, dst_port):

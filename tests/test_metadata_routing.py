@@ -1,7 +1,6 @@
 """skb metadata (mark, DSCP, traffic class, UID, oif) on fake TCP and the flow route cache."""
 
 import time
-import uuid
 
 import pytest
 
@@ -13,7 +12,6 @@ from helpers import (
     NS_ADDR_A,
     NS_ADDR_B,
     NS_B,
-    NetnsNftProbe,
     PORTS_A,
     PORTS_B,
     VETH_A,
@@ -27,6 +25,9 @@ from helpers import (
     load_managed_module,
     make_netns_ingress_flag_drop_probe,
     make_netns_ingress_payload_drop_probe,
+    make_nft_probe,
+    match_flags,
+    match_tuple,
     parse_guest_json,
     read_module_stats,
     require_guest_command,
@@ -38,193 +39,44 @@ from helpers import (
 
 
 def make_netns_output_udp_mark_set_probe(vm, namespace, src_addr, src_port, dst_addr, dst_port, mark):
-    table_name = f"phantun_mark_set_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority -300; policy accept; }'"),
-        (
-            f"nft 'add rule inet {table_name} output "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"udp sport {src_port} udp dport {dst_port} "
-            f'counter meta mark set {mark:#x} accept comment "mark_udp_before_phantun"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+    match = match_tuple("udp", src_addr, src_port, dst_addr, dst_port)
+    rules = [("mark_udp_before_phantun", match, f"meta mark set {mark:#x} accept")]
+    return make_nft_probe(vm, namespace, "output", rules, priority=-300)
 
 
 def make_netns_output_tcp_mark_probe(vm, namespace, src_addr, src_port, dst_addr, dst_port, mark):
-    table_name = f"phantun_mark_seen_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority 0; policy accept; }'"),
-        (
-            f"nft 'add rule inet {table_name} output "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} meta mark {mark:#x} "
-            f'counter accept comment "marked_fake_tcp"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+    match = match_tuple("tcp", src_addr, src_port, dst_addr, dst_port)
+    return make_nft_probe(vm, namespace, "output", [("marked_fake_tcp", f"{match} meta mark {mark:#x}", "accept")])
 
 
-def make_netns_prerouting_syn_meta_set_probe(
-    vm,
-    namespace,
-    src_addr,
-    src_port,
-    dst_addr,
-    dst_port,
-    mark,
-    dscp,
+def make_netns_prerouting_meta_set_probe(
+    vm, namespace, comment, flags, src_addr, src_port, dst_addr, dst_port, mark, dscp
 ):
-    table_name = f"phantun_in_meta_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (
-            f"nft 'add chain inet {table_name} prerouting "
-            "{ type filter hook prerouting priority -500; policy accept; }'"
-        ),
-        (
-            f"nft 'add rule inet {table_name} prerouting "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            "tcp flags & (fin|syn|rst|ack) == syn "
-            f"counter meta mark set {mark:#x} ip dscp set {dscp:#x} "
-            'accept comment "mark_inbound_syn_before_phantun"\''
-        ),
+    """Give inbound segments with these flags a mark and a DSCP before the module sees them."""
+    match = f"{match_tuple('tcp', src_addr, src_port, dst_addr, dst_port)} {match_flags(flags)}"
+    action = f"meta mark set {mark:#x} ip dscp set {dscp:#x} accept"
+    return make_nft_probe(vm, namespace, "prerouting", [(comment, match, action)])
+
+
+def make_netns_output_synack_reply_scope_probe(vm, namespace, src_addr, src_port, dst_addr, dst_port, mark, dscp):
+    match = f"{match_tuple('tcp', src_addr, src_port, dst_addr, dst_port)} {match_flags('syn|ack')}"
+    rules = [
+        ("inbound_marked_synack", f"{match} meta mark {mark:#x} ip dscp {dscp:#x}", "accept"),
+        ("default_synack_retransmit", f"{match} meta mark 0 ip dscp 0x0", "accept"),
     ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "prerouting")
+    return make_nft_probe(vm, namespace, "output", rules)
 
 
-def make_netns_output_synack_reply_scope_probe(
-    vm,
-    namespace,
-    src_addr,
-    src_port,
-    dst_addr,
-    dst_port,
-    mark,
-    dscp,
-):
-    table_name = f"phantun_reply_scope_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority 0; policy accept; }'"),
-        (
-            f"nft 'add rule inet {table_name} output "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            "tcp flags & (fin|syn|rst|ack) == syn|ack "
-            f"meta mark {mark:#x} ip dscp {dscp:#x} "
-            'counter accept comment "inbound_marked_synack"\''
-        ),
-        (
-            f"nft 'add rule inet {table_name} output "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            "tcp flags & (fin|syn|rst|ack) == syn|ack "
-            "meta mark 0 ip dscp 0x0 "
-            'counter accept comment "default_synack_retransmit"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+def make_netns_output_ack_reply_scope_probe(vm, namespace, src_addr, src_port, dst_addr, dst_port, mark, dscp):
+    match = f"{match_tuple('tcp', src_addr, src_port, dst_addr, dst_port)} {match_flags('ack')}"
+    rules = [("inbound_marked_ack", f"{match} meta mark {mark:#x} ip dscp {dscp:#x}", "accept")]
+    return make_nft_probe(vm, namespace, "output", rules)
 
 
-def make_netns_prerouting_ack_meta_set_probe(
-    vm,
-    namespace,
-    src_addr,
-    src_port,
-    dst_addr,
-    dst_port,
-    mark,
-    dscp,
-):
-    table_name = f"phantun_ack_meta_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (
-            f"nft 'add chain inet {table_name} prerouting "
-            "{ type filter hook prerouting priority -500; policy accept; }'"
-        ),
-        (
-            f"nft 'add rule inet {table_name} prerouting "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            "tcp flags & (fin|syn|rst|ack) == ack "
-            f"counter meta mark set {mark:#x} ip dscp set {dscp:#x} "
-            'accept comment "mark_inbound_ack_before_phantun"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "prerouting")
-
-
-def make_netns_output_ack_reply_scope_probe(
-    vm,
-    namespace,
-    src_addr,
-    src_port,
-    dst_addr,
-    dst_port,
-    mark,
-    dscp,
-):
-    table_name = f"phantun_ack_reply_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (f"nft 'add chain inet {table_name} output " "{ type filter hook output priority 0; policy accept; }'"),
-        (
-            f"nft 'add rule inet {table_name} output "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            "tcp flags & (fin|syn|rst|ack) == ack "
-            f"meta mark {mark:#x} ip dscp {dscp:#x} "
-            'counter accept comment "inbound_marked_ack"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
-
-
-def make_netns_ingress_synack_dscp_drop_probe(
-    vm,
-    namespace,
-    device,
-    src_addr,
-    src_port,
-    dst_addr,
-    dst_port,
-    dscp,
-):
-    table_name = f"phantun_dscp_drop_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table netdev {table_name} >/dev/null 2>&1 || true",
-        f"nft add table netdev {table_name}",
-        (
-            f"nft 'add chain netdev {table_name} ingress "
-            f"{{ type filter hook ingress device {device} priority 0; policy accept; }}'"
-        ),
-        (
-            f"nft 'add rule netdev {table_name} ingress "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"tcp sport {src_port} tcp dport {dst_port} "
-            "tcp flags & (fin|syn|rst|ack) == syn|ack "
-            f'ip dscp {dscp:#x} counter drop comment "dscp_synack_drop"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "netdev", table_name, "ingress")
+def make_netns_ingress_synack_dscp_drop_probe(vm, namespace, device, src_addr, src_port, dst_addr, dst_port, dscp):
+    match = f"{match_tuple('tcp', src_addr, src_port, dst_addr, dst_port)} {match_flags('syn|ack')}"
+    rules = [("dscp_synack_drop", f"{match} ip dscp {dscp:#x}", "drop")]
+    return make_nft_probe(vm, namespace, "ingress", rules, device=device)
 
 
 def test_netns_outbound_mark_propagates_to_fake_tcp(phantun_module, vm):
@@ -757,9 +609,11 @@ def test_netns_inbound_metadata_is_reply_scoped(phantun_module, vm):
     dst_port = PORTS_B[0]
     mark = 0x42
     dscp = 0x12
-    inbound_marker = make_netns_prerouting_syn_meta_set_probe(
+    inbound_marker = make_netns_prerouting_meta_set_probe(
         vm,
         NS_B,
+        "mark_inbound_syn_before_phantun",
+        "syn",
         NS_ADDR_A,
         src_port,
         NS_ADDR_B,
@@ -879,9 +733,11 @@ def test_netns_established_payload_ack_uses_inbound_reply_metadata(phantun_modul
         if [entry["message"] for entry in setup_data.get("received", [])] != ["setup"]:
             pytest.fail(f"metadata ACK setup receiver saw unexpected payloads: {setup_data!r}")
 
-        inbound_marker = make_netns_prerouting_ack_meta_set_probe(
+        inbound_marker = make_netns_prerouting_meta_set_probe(
             vm,
             NS_B,
+            "mark_inbound_ack_before_phantun",
+            "ack",
             NS_ADDR_A,
             src_port,
             NS_ADDR_B,

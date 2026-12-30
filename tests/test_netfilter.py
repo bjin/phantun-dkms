@@ -19,6 +19,8 @@ from helpers import (
     load_managed_module,
     make_netns_output_flag_probe,
     make_netns_prerouting_flag_drop_probe,
+    make_nft_probe,
+    match_tuple,
     parse_guest_json,
     require_guest_command,
     run_in_netns,
@@ -41,186 +43,25 @@ FWD_ADDR_B = "10.220.0.2"
 # Build small INPUT policies that mimic stateful host firewalls. The reply path
 # should survive on conntrack state alone when there is no explicit UDP allow.
 def make_netns_input_probe(vm, namespace, dst_port, allow_udp_dport):
-    table_name = f"phantun_in_valid_{uuid.uuid4().hex[:8]}"
-    run_in_netns(vm, namespace, ["nft", "delete", "table", "inet", table_name], check=False)
-    run_in_netns(vm, namespace, ["nft", "add", "table", "inet", table_name])
-    run_in_netns(
-        vm,
-        namespace,
-        [
-            "nft",
-            "add",
-            "chain",
-            "inet",
-            table_name,
-            "input",
-            "{ type filter hook input priority 0; policy drop; }",
-        ],
-    )
-    run_in_netns(
-        vm,
-        namespace,
-        [
-            "nft",
-            "add",
-            "rule",
-            "inet",
-            table_name,
-            "input",
-            "iifname",
-            "lo",
-            "counter",
-            "accept",
-            "comment",
-            "loopback",
-        ],
-    )
-    run_in_netns(
-        vm,
-        namespace,
-        [
-            "nft",
-            "add",
-            "rule",
-            "inet",
-            table_name,
-            "input",
-            "ct",
-            "state",
-            "established,related",
-            "counter",
-            "accept",
-            "comment",
-            "established",
-        ],
-    )
-    run_in_netns(
-        vm,
-        namespace,
-        [
-            "nft",
-            "add",
-            "rule",
-            "inet",
-            table_name,
-            "input",
-            "ct",
-            "state",
-            "invalid",
-            "counter",
-            "drop",
-            "comment",
-            "invalid_drop",
-        ],
-    )
+    rules = [
+        ("loopback", "iifname lo", "accept"),
+        ("established", "ct state established,related", "accept"),
+        ("invalid_drop", "ct state invalid", "drop"),
+    ]
     if allow_udp_dport:
-        run_in_netns(
-            vm,
-            namespace,
-            [
-                "nft",
-                "add",
-                "rule",
-                "inet",
-                table_name,
-                "input",
-                "udp",
-                "dport",
-                str(dst_port),
-                "counter",
-                "accept",
-                "comment",
-                "udp_accept",
-            ],
-        )
-    run_in_netns(
-        vm,
-        namespace,
-        [
-            "nft",
-            "add",
-            "rule",
-            "inet",
-            table_name,
-            "input",
-            "counter",
-            "drop",
-            "comment",
-            "final_drop",
-        ],
-    )
-    return NetnsNftProbe(namespace, "inet", table_name, "input")
+        rules.append(("udp_accept", f"udp dport {dst_port}", "accept"))
+    rules.append(("final_drop", "", "drop"))
+    return make_nft_probe(vm, namespace, "input", rules, policy="drop")
 
 
 def make_netns_output_invalid_drop_probe(vm, namespace):
-    table_name = f"phantun_out_invalid_{uuid.uuid4().hex[:8]}"
-    run_in_netns(vm, namespace, ["nft", "delete", "table", "inet", table_name], check=False)
-    run_in_netns(vm, namespace, ["nft", "add", "table", "inet", table_name])
-    run_in_netns(
-        vm,
-        namespace,
-        [
-            "nft",
-            "add",
-            "chain",
-            "inet",
-            table_name,
-            "output",
-            "{ type filter hook output priority 0; policy accept; }",
-        ],
-    )
-    run_in_netns(
-        vm,
-        namespace,
-        [
-            "nft",
-            "add",
-            "rule",
-            "inet",
-            table_name,
-            "output",
-            "ct",
-            "state",
-            "invalid",
-            "counter",
-            "drop",
-            "comment",
-            "invalid_drop_out",
-        ],
-    )
-    return NetnsNftProbe(namespace, "inet", table_name, "output")
+    return make_nft_probe(vm, namespace, "output", [("invalid_drop_out", "ct state invalid", "drop")])
 
 
-def make_netns_prerouting_udp_mark_set_probe(
-    vm,
-    namespace,
-    src_addr,
-    src_port,
-    dst_addr,
-    dst_port,
-    mark,
-):
-    table_name = f"phantun_udp_mark_{uuid.uuid4().hex[:8]}"
-    lines = [
-        f"nft delete table inet {table_name} >/dev/null 2>&1 || true",
-        f"nft add table inet {table_name}",
-        (
-            f"nft 'add chain inet {table_name} prerouting "
-            "{ type filter hook prerouting priority -500; policy accept; }'"
-        ),
-        (
-            f"nft 'add rule inet {table_name} prerouting "
-            f"ip saddr {src_addr} ip daddr {dst_addr} "
-            f"udp sport {src_port} udp dport {dst_port} "
-            f'counter meta mark set {mark:#x} accept comment "spoof_old_reinject_mark"\''
-        ),
-    ]
-    run_in_netns(vm, namespace, "\n".join(lines))
-    return NetnsNftProbe(namespace, "inet", table_name, "prerouting")
-
-
-def make_netns_input_invalid_drop_probe(vm, namespace, dst_port):
-    return make_netns_input_probe(vm, namespace, dst_port, allow_udp_dport=True)
+def make_netns_prerouting_udp_mark_set_probe(vm, namespace, src_addr, src_port, dst_addr, dst_port, mark):
+    match = match_tuple("udp", src_addr, src_port, dst_addr, dst_port)
+    rules = [("spoof_old_reinject_mark", match, f"meta mark set {mark:#x} accept")]
+    return make_nft_probe(vm, namespace, "prerouting", rules)
 
 
 def cleanup_forwarding_topology(vm):
@@ -345,7 +186,7 @@ def test_netns_reinjected_udp_passes_conntrack_input_policy(phantun_module, vm):
 
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
-    input_probe = make_netns_input_invalid_drop_probe(vm, NS_B, dst_port)
+    input_probe = make_netns_input_probe(vm, NS_B, dst_port, allow_udp_dport=True)
     server = spawn_netns_scenario(
         vm,
         NS_B,
