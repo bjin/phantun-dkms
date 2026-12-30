@@ -554,26 +554,6 @@ static bool phantun_response_enabled(void) {
     return phantun_request_enabled() && phantun_cfg.handshake_response_len > 0;
 }
 
-static void phantun_send_flow_rst(struct pht_flow *flow, struct net *net) {
-    struct pht_endpoint_pair ep;
-    struct pht_tx_meta meta;
-    u32 seq;
-    u32 ack;
-    int ifindex;
-
-    spin_lock_bh(&flow->lock);
-    ep = flow->endpoints;
-    seq = flow->seq;
-    ack = flow->ack;
-    meta = flow->local_tx_meta;
-    spin_unlock_bh(&flow->lock);
-
-    if (!pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_RST, NULL, 0, &meta, &ifindex)) {
-        pht_flow_set_egress_ifindex(flow, ifindex);
-        pht_stats_inc(PHT_STAT_RST_SENT);
-    }
-}
-
 /* Returns 0 for a successful emit, a stale-generation drop, or a transient
  * local I/O drop where the UDP skb is intentionally consumed. In-flight
  * -EMSGSIZE is consumed as a per-packet oversized drop. Any other error owns
@@ -676,35 +656,10 @@ static int phantun_send_established_udp(struct pht_flow *flow, const struct pht_
 
     if (fatal_failure) {
         if (send_rst_on_fatal_failure)
-            phantun_send_flow_rst(flow, net);
+            pht_flow_send_control(flow, PHT_CONTROL_SEND_FAILURE_RST, NULL);
         pht_flow_remove(flow);
     }
 
-    return ret;
-}
-
-/* @reply_meta comes from the inbound fake-TCP packet being answered. It applies
- * to this emission only and must not be persisted in the flow; retransmits and
- * other synthetic packets use the flow's cached local_tx_meta instead.
- */
-static int phantun_send_synack(struct pht_flow *flow, struct net *net,
-                               const struct pht_tx_meta *reply_meta) {
-    struct pht_endpoint_pair ep;
-    u32 seq;
-    u32 ack;
-    int ifindex;
-    int ret;
-
-    spin_lock_bh(&flow->lock);
-    ep = flow->endpoints;
-    seq = flow->local_isn;
-    ack = flow->peer_syn_next;
-    spin_unlock_bh(&flow->lock);
-
-    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_SYN | PHT_TCP_FLAG_ACK, NULL, 0,
-                            reply_meta, &ifindex);
-    if (!ret)
-        pht_flow_set_egress_ifindex(flow, ifindex);
     return ret;
 }
 
@@ -721,92 +676,6 @@ static int phantun_send_rstack(struct net *net, const struct pht_endpoint_pair *
                             NULL);
     if (!ret)
         pht_stats_inc(PHT_STAT_RST_SENT);
-    return ret;
-}
-
-static int phantun_send_handshake_request(struct pht_flow *flow, struct net *net) {
-    struct pht_endpoint_pair ep;
-    struct pht_tx_meta meta;
-    u32 seq;
-    u32 ack;
-    size_t req_len = phantun_cfg.handshake_request_len;
-    int ifindex;
-    int ret;
-
-    spin_lock_bh(&flow->lock);
-    ep = flow->endpoints;
-    seq = flow->local_isn + 1;
-    ack = flow->ack;
-    meta = flow->local_tx_meta;
-    spin_unlock_bh(&flow->lock);
-
-    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_ACK, phantun_cfg.handshake_request,
-                            req_len, &meta, &ifindex);
-    if (!ret) {
-        spin_lock_bh(&flow->lock);
-        if (flow->state != PHT_FLOW_STATE_DEAD) {
-            flow->last_activity_jiffies = jiffies;
-            flow->egress_ifindex = ifindex;
-        }
-        spin_unlock_bh(&flow->lock);
-        pht_stats_inc(PHT_STAT_REQUEST_PAYLOADS_INJECTED);
-    }
-    return ret;
-}
-
-/* Same reply-scoped metadata rule as phantun_send_synack(). */
-static int phantun_send_handshake_response(struct pht_flow *flow, struct net *net,
-                                           const struct pht_tx_meta *reply_meta) {
-    struct pht_endpoint_pair ep;
-    u32 seq;
-    u32 ack;
-    size_t resp_len = phantun_cfg.handshake_response_len;
-    int ifindex;
-    int ret;
-
-    spin_lock_bh(&flow->lock);
-    ep = flow->endpoints;
-    seq = flow->local_isn + 1;
-    ack = flow->ack;
-    spin_unlock_bh(&flow->lock);
-
-    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_ACK, phantun_cfg.handshake_response,
-                            resp_len, reply_meta, &ifindex);
-    if (!ret) {
-        spin_lock_bh(&flow->lock);
-        if (flow->state != PHT_FLOW_STATE_DEAD) {
-            flow->last_activity_jiffies = jiffies;
-            flow->egress_ifindex = ifindex;
-        }
-        spin_unlock_bh(&flow->lock);
-        pht_stats_inc(PHT_STAT_RESPONSE_PAYLOADS_INJECTED);
-    }
-    return ret;
-}
-
-static int phantun_send_idle_ack(struct pht_flow *flow, struct net *net,
-                                 const struct pht_tx_meta *reply_meta) {
-    struct pht_endpoint_pair ep;
-    u32 seq;
-    u32 ack;
-    int ifindex;
-    int ret;
-
-    spin_lock_bh(&flow->lock);
-    ep = flow->endpoints;
-    seq = flow->seq;
-    ack = flow->ack;
-    spin_unlock_bh(&flow->lock);
-
-    ret = pht_emit_fake_tcp(net, &ep, seq, ack, PHT_TCP_FLAG_ACK, NULL, 0, reply_meta, &ifindex);
-    if (!ret) {
-        spin_lock_bh(&flow->lock);
-        if (flow->state != PHT_FLOW_STATE_DEAD) {
-            flow->last_activity_jiffies = jiffies;
-            flow->egress_ifindex = ifindex;
-        }
-        spin_unlock_bh(&flow->lock);
-    }
     return ret;
 }
 
@@ -1017,7 +886,7 @@ static int phantun_finalize_established_rx(
         if (action->reinject_payload && phantun_should_suppress_idle_ack(flow)) {
             pht_stats_inc(PHT_STAT_IDLE_ACKS_SUPPRESSED);
         } else {
-            ret = phantun_send_idle_ack(flow, net, reply_meta);
+            ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, reply_meta);
             if (phantun_io_error_is_transient(ret))
                 ret = 0;
         }
@@ -1614,7 +1483,7 @@ static void phantun_pre_routing_accept_syn(const struct phantun_pre_routing_ctx 
         return;
     }
 
-    ret = phantun_send_synack(new_flow, ctx->net, &ctx->tx_meta);
+    ret = pht_flow_send_control(new_flow, PHT_CONTROL_SYNACK, &ctx->tx_meta);
     if (ret) {
         pht_pr_warn_rl("failed to emit SYN|ACK: %d\n", ret);
         /* Transient local drops leave SYN|ACK to the handshake retransmit timer. */
@@ -1672,7 +1541,7 @@ static void phantun_pre_routing_yield_initiator(const struct phantun_pre_routing
     pht_pr_info_rl("collision on tuple; switching to responder role\n");
     pht_stats_inc(PHT_STAT_COLLISIONS_LOST);
 
-    ret = phantun_send_synack(new_flow, ctx->net, &ctx->tx_meta);
+    ret = pht_flow_send_control(new_flow, PHT_CONTROL_SYNACK, &ctx->tx_meta);
     if (ret) {
         pht_pr_warn_rl("failed to emit SYN|ACK after collision handoff: %d\n", ret);
         if (!phantun_io_error_is_transient(ret))
@@ -1737,7 +1606,7 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
     if (complete == PHT_FLOW_COMPLETE_STALE)
         return;
     if (complete == PHT_FLOW_COMPLETE_ALREADY_ESTABLISHED) {
-        ret = phantun_send_idle_ack(flow, ctx->net, &ctx->tx_meta);
+        ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, &ctx->tx_meta);
         if (ret)
             pht_pr_warn_rl("failed to ACK duplicate SYN|ACK: %d\n", ret);
         return;
@@ -1745,7 +1614,7 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
 
     pht_flow_touch_inbound(flow);
     if (phantun_request_enabled()) {
-        ret = phantun_send_handshake_request(flow, ctx->net);
+        ret = pht_flow_send_control(flow, PHT_CONTROL_HANDSHAKE_REQUEST, NULL);
         if (ret) {
             pht_pr_warn_rl("failed to emit handshake request: %d\n", ret);
             if (!phantun_io_error_is_transient(ret)) {
@@ -1757,7 +1626,7 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
 
     ret = phantun_flush_queued_udp(flow, ctx->net, &flushed_payload);
     if (!ret && !phantun_request_enabled() && !flushed_payload) {
-        ret = phantun_send_idle_ack(flow, ctx->net, &ctx->tx_meta);
+        ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, &ctx->tx_meta);
         if (phantun_io_error_is_transient(ret))
             ret = 0;
     }
@@ -1883,7 +1752,7 @@ phantun_pre_routing_complete_responder(const struct phantun_pre_routing_ctx *ctx
         /* Completion reserved this range before publishing ESTABLISHED.
          * Losing the optional output cannot block ordinary UDP.
          */
-        ret = phantun_send_handshake_response(flow, ctx->net, &ctx->tx_meta);
+        ret = pht_flow_send_control(flow, PHT_CONTROL_HANDSHAKE_RESPONSE, &ctx->tx_meta);
         if (ret) {
             pht_pr_warn_rl("failed to emit handshake response: %d\n", ret);
             if (!phantun_io_error_is_transient(ret)) {
@@ -1918,7 +1787,7 @@ static void phantun_pre_routing_syn_rcvd(const struct phantun_pre_routing_ctx *c
 
     if (phantun_tcp_is_bare_syn(view) && phantun_tcp_syn_is_aligned(view) &&
         ntohl(view->tcp->seq) + 1 == snap->peer_syn_next) {
-        ret = phantun_send_synack(flow, ctx->net, &ctx->tx_meta);
+        ret = pht_flow_send_control(flow, PHT_CONTROL_SYNACK, &ctx->tx_meta);
         if (ret)
             pht_pr_warn_rl("failed to re-emit SYN|ACK: %d\n", ret);
         return;
@@ -1959,7 +1828,7 @@ static void phantun_pre_routing_established_syn(const struct phantun_pre_routing
     if (snap->role == PHT_FLOW_ROLE_INITIATOR &&
         phantun_tcp_is_clean_synack(view, snap->local_isn + 1) &&
         ntohl(view->tcp->seq) + 1 == snap->peer_syn_next) {
-        ret = phantun_send_idle_ack(flow, ctx->net, &ctx->tx_meta);
+        ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, &ctx->tx_meta);
         if (ret)
             pht_pr_warn_rl("failed to ACK duplicate current-generation SYN|ACK: %d\n", ret);
         return;
@@ -1977,7 +1846,7 @@ static void phantun_pre_routing_established_syn(const struct phantun_pre_routing
     }
 
     if (snap->role == PHT_FLOW_ROLE_RESPONDER && ntohl(view->tcp->seq) + 1 == snap->peer_syn_next) {
-        ret = phantun_send_synack(flow, ctx->net, &ctx->tx_meta);
+        ret = pht_flow_send_control(flow, PHT_CONTROL_SYNACK, &ctx->tx_meta);
         if (ret)
             pht_pr_warn_rl("failed to re-emit SYN|ACK for duplicate established SYN: %d\n", ret);
         return;

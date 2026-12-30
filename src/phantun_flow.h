@@ -61,6 +61,24 @@ enum pht_flow_queue_result {
     PHT_FLOW_QUEUE_RETRY,
 };
 
+/* Packets a flow generates for itself, as opposed to translated UDP payloads.
+ * pht_flow_send_control() maps each kind to its header fields.
+ */
+enum pht_control_kind {
+    /* Timer-driven SYN or SYN|ACK, chosen by the current half-open state. */
+    PHT_CONTROL_HANDSHAKE_RETRY,
+    PHT_CONTROL_SYNACK,
+    PHT_CONTROL_HANDSHAKE_REQUEST,
+    PHT_CONTROL_HANDSHAKE_RESPONSE,
+    PHT_CONTROL_IDLE_ACK,
+    /* The same packet as an idle ACK, but a probe is not flow activity. */
+    PHT_CONTROL_KEEPALIVE,
+    /* An established payload could not be sent locally. */
+    PHT_CONTROL_SEND_FAILURE_RST,
+    /* Retry exhaustion, liveness timeout or table destruction. */
+    PHT_CONTROL_TEARDOWN_RST,
+};
+
 struct pht_flow_handshake_complete_args {
     enum pht_flow_state expected_state;
     u32 local_seq_start;
@@ -253,6 +271,8 @@ struct pht_flow_table {
      */
     spinlock_t half_open_lock;
     struct net *net;
+    /* Immutable and outlives the table. */
+    const struct phantun_config *cfg;
 };
 
 bool pht_flow_state_is_half_open(enum pht_flow_state state);
@@ -301,6 +321,13 @@ static inline void pht_flow_touch_inbound_locked(struct pht_flow *flow) {
 }
 
 void pht_flow_set_egress_ifindex(struct pht_flow *flow, int ifindex);
+/* Send one control packet; the caller holds a flow reference but no flow lock.
+ * @meta, when set, comes from the inbound fake-TCP packet being answered: it
+ * applies to this packet only and is never persisted in the flow. NULL selects
+ * the flow's cached local_tx_meta.
+ */
+int pht_flow_send_control(struct pht_flow *flow, enum pht_control_kind kind,
+                          const struct pht_tx_meta *meta);
 enum pht_flow_queue_result pht_flow_queue_half_open_skb(struct pht_flow *flow, struct sk_buff *skb,
                                                         const struct pht_tx_meta *meta);
 void pht_flow_set_queued_skb(struct pht_flow *flow, struct sk_buff *skb,
