@@ -1,7 +1,5 @@
 """Local addresses, routes, and devices: endpoint validity and topology-change invalidation."""
 
-import time
-
 import pytest
 
 from helpers import (
@@ -16,10 +14,10 @@ from helpers import (
     VETH_B,
     VETH_B_ALT,
     assert_completed,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_second_path,
     ensure_netns_topology,
-    load_fast_liveness_module,
     load_managed_module,
     make_netns_ingress_payload_drop_probe,
     make_netns_output_flag_probe,
@@ -35,6 +33,7 @@ from helpers import (
     run_netns_scenario,
     run_ping_pong,
     spawn_netns_scenario,
+    wait_for_flows_current,
     wait_for_guest_condition,
 )
 
@@ -46,7 +45,7 @@ SECONDARY_ADDR_A = "10.200.0.10"
 SECONDARY_ADDR_B = "10.200.0.20"
 
 
-def assert_flow_recreated_after_local_topology_change(vm, change_steps, label, settle_cmd=None):
+def assert_flow_recreated_after_local_topology_change(vm, change_steps, label, settle_cmd):
     src_port = PORTS_A[0]
     dst_port = PORTS_B[0]
     reconnect_probe = make_netns_output_flag_probe(
@@ -97,10 +96,9 @@ def assert_flow_recreated_after_local_topology_change(vm, change_steps, label, s
 
         for step in change_steps:
             vm.run(step)
-        if settle_cmd is not None:
-            wait_for_guest_condition(vm, settle_cmd, timeout=5, description=f"{label} settle")
-        else:
-            time.sleep(0.2)
+        wait_for_guest_condition(vm, settle_cmd, timeout=5, description=f"{label} settle")
+        # The change itself removes the flow in NS_A, not the next datagram.
+        assert_module_stats(vm, flows_current=1, flows_created=2)
         rst_sent_after_change = read_module_stats(vm)["rst_sent"]
         if rst_sent_after_change != baseline_rst_sent:
             pytest.fail(
@@ -195,13 +193,7 @@ def test_netns_ipv4_secondary_addresses_are_preserved_and_removed_flows_invalida
         if flows_before_remove < 1:
             pytest.fail("expected at least one current flow before removing the secondary local address")
         run_in_netns(vm, NS_A, ["ip", "addr", "del", f"{SECONDARY_ADDR_A}/32", "dev", VETH_A])
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if read_module_stat(vm, "flows_current") <= flows_before_remove - 1:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail("removing the exact secondary local IPv4 address did not invalidate its flow")
+        wait_for_flows_current(vm, flows_before_remove - 1, reason="removing the exact secondary local IPv4 address")
     finally:
         probe_a.cleanup(vm)
         probe_b.cleanup(vm)
@@ -315,7 +307,7 @@ def test_ipv6_link_local_endpoints_are_rejected(phantun_module, vm):
 
 
 def test_route_change_revalidates_cached_dst_without_rst(phantun_module, vm):
-    load_fast_liveness_module(phantun_module)
+    load_managed_module(phantun_module)
     ensure_netns_topology(vm)
 
     if not require_guest_command(vm, "nft"):
@@ -407,7 +399,6 @@ def test_route_change_revalidates_cached_dst_without_rst(phantun_module, vm):
 
         baseline_rst_sent = read_module_stats(vm)["rst_sent"]
         run_in_netns(vm, NS_A, ["ip", "route", "replace", NS_ADDR_B, "dev", VETH_A_ALT, "src", NS_ADDR_A])
-        time.sleep(0.2)
 
         second = run_netns_scenario(
             vm,
@@ -443,7 +434,7 @@ def test_route_change_revalidates_cached_dst_without_rst(phantun_module, vm):
 
 
 def test_device_down_invalidation_recreates_flow(phantun_module, vm):
-    load_fast_liveness_module(phantun_module)
+    load_managed_module(phantun_module)
     ensure_netns_topology(vm)
 
     if not require_guest_command(vm, "nft"):
@@ -470,7 +461,7 @@ def test_device_down_invalidation_recreates_flow(phantun_module, vm):
 
 
 def test_local_addr_removal_invalidation_recreates_flow(phantun_module, vm):
-    load_fast_liveness_module(phantun_module)
+    load_managed_module(phantun_module)
     ensure_netns_topology(vm)
 
     if not require_guest_command(vm, "nft"):
