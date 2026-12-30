@@ -1,14 +1,10 @@
 """handshake_request/handshake_response control payloads: injection, hiding, loss, and sequence slots."""
 
 import base64
-import json
-import time
-import uuid
 
 import pytest
 
 from helpers import (
-    MANAGED_LOCAL_PORTS,
     NS_A,
     NS_ADDR_A,
     NS_ADDR_B,
@@ -17,1466 +13,215 @@ from helpers import (
     PORTS_B,
     REQ,
     RESP,
-    VETH_A,
-    VETH_B,
-    assert_completed,
-    cleanup_netns_topology,
-    ensure_netns_topology,
+    assert_module_stats,
     kernel_has_base64_support,
-    load_fast_liveness_module,
-    load_managed_module,
-    make_netns_ingress_payload_drop_probe,
-    make_netns_output_flag_probe,
-    make_netns_output_ipv4_pure_ack_probe,
     make_netns_tcp_payload_probe,
-    parse_guest_json,
-    read_module_stats,
-    received_messages,
-    reply_messages,
-    require_guest_command,
-    run_in_netns,
-    run_netns_scenario,
-    spawn_netns_scenario,
-    write_guest_text,
 )
 
-REQ_BASE64 = "base64:" + base64.b64encode(REQ.encode()).decode()
-RESP_BASE64 = "base64:" + base64.b64encode(RESP.encode()).decode()
+PEER_ISN = 4095
+# The peer's first payload byte. A configured hint is expected here, and only here.
+SLOT = PEER_ISN + 1
 
 
-def test_handshake_request_is_injected_and_hidden_from_udp_app(phantun_module, vm):
-    load_managed_module(phantun_module, handshake_request=REQ)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    probe = make_netns_tcp_payload_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "src_port": src_port,
-                "dst_addr": NS_ADDR_B,
-                "dst_port": dst_port,
-                "payload": REQ,
-                "comment": "req_only",
-                "action": "accept",
-            }
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_many",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-        },
+def test_handshake_request_is_injected_and_hidden_from_udp_app(module_link, vm):
+    app_a, app_b = module_link(handshake_request=REQ)
+    for payload in ("client-0", "client-1"):
+        app_a.send(payload)
+        app_b.expect(payload)
+    app_b.send("reply")
+    app_a.expect("reply")
+    app_b.expect_nothing()
+    assert_module_stats(
+        vm, request_payloads_injected=1, response_payloads_injected=0, shaping_payloads_dropped=1, rst_sent=0
     )
 
-    try:
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["client-0", "client-1"],
-                "delay_ms": 100,
-            },
-        )
-        server_result = server.communicate(timeout=15)
 
-        assert_completed(client_result, "request-only sender")
-        assert_completed(server_result, "request-only receiver")
+@pytest.mark.parametrize("encoding", ["plain", "base64"])
+def test_handshake_request_and_response_are_both_hidden_from_udp_apps(module_link, vm, encoding):
+    request, response = REQ, RESP
+    if encoding == "base64":
+        if not kernel_has_base64_support(vm):
+            pytest.skip("kernel lacks in-kernel base64 decode support")
+        request, response = ("base64:" + base64.b64encode(hint.encode()).decode() for hint in (REQ, RESP))
+    app_a, app_b = module_link(handshake_request=request, handshake_response=response)
+    a = {"src_addr": NS_ADDR_A, "src_port": PORTS_A[0], "dst_addr": NS_ADDR_B, "dst_port": PORTS_B[0]}
+    b = {"src_addr": NS_ADDR_B, "src_port": PORTS_B[0], "dst_addr": NS_ADDR_A, "dst_port": PORTS_A[0]}
+    request_probe = make_netns_tcp_payload_probe(vm, NS_A, [{**a, "payload": REQ, "comment": "request"}])
+    response_probe = make_netns_tcp_payload_probe(vm, NS_B, [{**b, "payload": RESP, "comment": "response"}])
 
-        server_data = parse_guest_json(server_result.stdout, "request-only server stdout")
-        if received_messages(server_data) != ["client-0", "client-1"]:
-            pytest.fail(f"unexpected responder payloads: {received_messages(server_data)!r}")
-        if REQ in received_messages(server_data):
-            pytest.fail("handshake_request leaked to responder UDP app")
-        if probe.packets(vm, "req_only") == 0:
-            pytest.fail("did not observe handshake_request on the TCP output path")
-    finally:
-        probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+    for index in range(2):
+        app_a.send(f"client-{index}")
+        app_b.expect(f"client-{index}")
+        app_b.send(f"reply-{index}")
+        app_a.expect(f"reply-{index}")
+    app_a.expect_nothing()
+    app_b.expect_nothing()
+    assert request_probe.packets(vm, "request") == 1
+    assert response_probe.packets(vm, "response") == 1
+    assert_module_stats(vm, shaping_payloads_dropped=2, rst_sent=0)
 
 
-@pytest.mark.parametrize(
-    ("request_param", "response_param"),
-    [
-        pytest.param(REQ, RESP, id="plain"),
-        pytest.param(REQ_BASE64, RESP_BASE64, id="base64"),
-    ],
-)
-def test_handshake_request_and_response_are_both_hidden_from_udp_apps(
-    phantun_module, vm, request_param, response_param
-):
-    if request_param.startswith("base64:") and not kernel_has_base64_support(vm):
-        pytest.skip("kernel lacks in-kernel base64 decode support")
-
-    load_managed_module(
-        phantun_module,
-        handshake_request=request_param,
-        handshake_response=response_param,
-    )
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    probe_a = make_netns_tcp_payload_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "src_port": src_port,
-                "dst_addr": NS_ADDR_B,
-                "dst_port": dst_port,
-                "payload": REQ,
-                "comment": "req_both",
-                "action": "accept",
-            }
-        ],
-    )
-    probe_b = make_netns_tcp_payload_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "src_port": dst_port,
-                "dst_addr": NS_ADDR_A,
-                "dst_port": src_port,
-                "payload": RESP,
-                "comment": "resp_both",
-                "action": "accept",
-            }
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_many_reply",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-            "replies": ["reply-0", "reply-1"],
-        },
-    )
-
-    try:
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many_recv",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["client-0", "client-1"],
-                "recv_count": 2,
-                "delay_ms": 100,
-            },
-            timeout=20,
-        )
-        server_result = server.communicate(timeout=20)
-
-        assert_completed(client_result, "request-response client")
-        assert_completed(server_result, "request-response server")
-
-        server_data = parse_guest_json(server_result.stdout, "request-response server stdout")
-        client_data = parse_guest_json(client_result.stdout, "request-response client stdout")
-
-        if received_messages(server_data) != ["client-0", "client-1"]:
-            pytest.fail(f"unexpected responder payloads: {received_messages(server_data)!r}")
-        if REQ in received_messages(server_data):
-            pytest.fail("handshake_request leaked to responder UDP app")
-        if reply_messages(client_data) != ["reply-0", "reply-1"]:
-            pytest.fail(f"unexpected initiator replies: {reply_messages(client_data)!r}")
-        if RESP in reply_messages(client_data):
-            pytest.fail("handshake_response leaked to initiator UDP app")
-        if probe_a.packets(vm, "req_both") == 0:
-            pytest.fail("did not observe handshake_request on the initiator TCP output path")
-        if probe_b.packets(vm, "resp_both") == 0:
-            pytest.fail("did not observe handshake_response on the responder TCP output path")
-    finally:
-        probe_a.cleanup(vm)
-        probe_b.cleanup(vm)
-        cleanup_netns_topology(vm)
+def test_handshake_response_without_request_is_disabled(raw_link, vm):
+    app, peer = raw_link(handshake_response=RESP)
+    synack = peer.open(PEER_ISN)
+    # The first application datagram takes the sequence space that the response
+    # would have used, and the peer's first payload is ordinary data.
+    app.send("reply")
+    peer.expect("ack", "reply", seq=synack.seq + 1)
+    peer.send_data("client")
+    app.expect("client")
+    assert_module_stats(vm, response_payloads_injected=0, shaping_payloads_dropped=0)
 
 
-def test_handshake_response_without_request_is_disabled(phantun_module, vm):
-    load_managed_module(phantun_module, handshake_response=RESP)
-    ensure_netns_topology(vm)
+def open_with_slot(raw_link, control, lost):
+    """Establish a flow that expects the peer's request or response at SLOT.
 
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    probe = make_netns_tcp_payload_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "src_port": dst_port,
-                "dst_addr": NS_ADDR_A,
-                "dst_port": src_port,
-                "payload": RESP,
-                "comment": "resp_disabled",
-                "action": "accept",
-            }
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "ping_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "reply": "pong",
-        },
-    )
-
-    try:
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "ping_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payload": "ping",
-            },
-        )
-        server_result = server.communicate(timeout=10)
-
-        assert_completed(client_result, "response-only client")
-        assert_completed(server_result, "response-only server")
-
-        server_data = parse_guest_json(server_result.stdout, "response-only server stdout")
-        client_data = parse_guest_json(client_result.stdout, "response-only client stdout")
-
-        if server_data.get("received") != "ping":
-            pytest.fail(f"unexpected responder payload: {server_data.get('received')!r}")
-        if client_data.get("reply") != "pong":
-            pytest.fail(f"unexpected initiator reply: {client_data.get('reply')!r}")
-        if probe.packets(vm, "resp_disabled") != 0:
-            pytest.fail("handshake_response should not be emitted when handshake_request is unset")
-    finally:
-        probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+    A lost hint is replaced by application data behind it. Returns (app, peer, hint).
+    """
+    if control == "request":
+        hint = REQ
+        app, peer = raw_link(handshake_request=REQ)
+        peer.half_open(PEER_ISN)
+    else:
+        hint = RESP
+        app, peer = raw_link(handshake_request=REQ, handshake_response=RESP)
+        app.send("opening")
+        peer.accept(PEER_ISN, final_payload=REQ)
+        peer.expect("ack", "opening", seq=peer.ack)
+        peer.ack += len("opening")
+    if lost:
+        peer.seq = SLOT + len(hint)
+        peer.send_data("behind-the-hint")
+        app.expect("behind-the-hint")
+        peer.drop_pure_acks()
+    else:
+        peer.send_data(hint)
+        peer.expect("ack", ack=SLOT + len(hint))
+    return app, peer, hint
 
 
-@pytest.mark.parametrize("delayed_control", [False, True], ids=["first-hint", "delayed-first-hint"])
-@pytest.mark.parametrize("control_payload", [REQ, RESP], ids=["request", "response"])
-def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(
-    phantun_module, vm, control_payload, delayed_control
-):
-    response_enabled = control_payload == RESP
-    load_managed_module(phantun_module, handshake_request=REQ, handshake_response=RESP if response_enabled else "")
-    ensure_netns_topology(vm)
-    if delayed_control and not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
+@pytest.mark.parametrize("delayed", [False, True], ids=["first-hint", "delayed-first-hint"])
+@pytest.mark.parametrize("control", ["request", "response"])
+def test_consumed_shaping_slot_delivers_wrapped_application_and_duplicates(raw_link, vm, control, delayed):
+    app, peer, hint = open_with_slot(raw_link, control, lost=delayed)
+    if delayed:
+        peer.send("ack", hint, seq=SLOT)
+        peer.expect("ack", ack=peer.seq)
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, shaping_payloads_dropped=1)
 
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    sender_ns, receiver_ns = (NS_B, NS_A) if response_enabled else (NS_A, NS_B)
-    endpoints = {
-        "bind_addr": NS_ADDR_B if response_enabled else NS_ADDR_A,
-        "bind_port": dst_port if response_enabled else src_port,
-        "target_addr": NS_ADDR_A if response_enabled else NS_ADDR_B,
-        "target_port": src_port if response_enabled else dst_port,
-    }
-    final_ack_capture = spawn_netns_scenario(
-        vm,
-        sender_ns,
-        "capture_tcp_packet",
-        {
-            **endpoints,
-            "payload": control_payload,
-            "include_outgoing": True,
-            "timeout_sec": 20,
-        },
-    )
-    server = None
-    replay_receiver = None
-    drop_control = None
-    try:
-        if delayed_control:
-            drop_control = make_netns_ingress_payload_drop_probe(
-                vm,
-                receiver_ns,
-                VETH_A if response_enabled else VETH_B,
-                [
-                    {
-                        "src_addr": endpoints["bind_addr"],
-                        "src_port": endpoints["bind_port"],
-                        "dst_addr": endpoints["target_addr"],
-                        "dst_port": endpoints["target_port"],
-                        "payload": control_payload,
-                        "comment": "delay_first_hint",
-                    }
-                ],
-            )
-        server = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "recv_until_timeout",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "count": 1,
-                "timeout_sec": 20,
-            },
-        )
-        baseline_stats = read_module_stats(vm)
-
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["client-final-ack"],
-            },
-        )
-        capture_result = final_ack_capture.communicate(timeout=20)
-        server_result = server.communicate(timeout=20)
-        assert_completed(client_result, "final-ACK sender")
-        assert_completed(capture_result, "capture final ACK control payload")
-        assert_completed(server_result, "final-ACK receiver")
-
-        final_ack_data = parse_guest_json(capture_result.stdout, "captured final ACK control payload")
-        if (final_ack_data.get("flags", 0) & 0x12) != 0x10:
-            pytest.fail(f"expected final ACK control payload, got {final_ack_data!r}")
-
-        server_data = parse_guest_json(server_result.stdout, "final-ACK receiver stdout")
-        if received_messages(server_data) != ["client-final-ack"]:
-            pytest.fail(f"final-ACK receiver saw unexpected payloads: {server_data!r}")
-
-        expected_drops = baseline_stats["shaping_payloads_dropped"] + 1 + response_enabled - delayed_control
-        deadline = time.monotonic() + 10
-        while True:
-            first_stats = read_module_stats(vm)
-            if first_stats["shaping_payloads_dropped"] >= expected_drops or time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-        if first_stats["shaping_payloads_dropped"] != expected_drops:
-            pytest.fail(
-                "each opening shaping payload must be accounted once: "
-                f"before={baseline_stats!r} after={first_stats!r}"
-            )
-
-        replay_receiver = spawn_netns_scenario(
-            vm,
-            receiver_ns,
-            "recv_until_timeout",
-            {
-                "bind_addr": endpoints["target_addr"],
-                "bind_port": endpoints["target_port"],
-                "count": 3,
-                "timeout_sec": 20,
-            },
-        )
-
-        if delayed_control:
-            assert drop_control.packets(vm, "delay_first_hint") > 0
-            drop_control.cleanup(vm)
-            assert_completed(
-                run_netns_scenario(
-                    vm,
-                    sender_ns,
-                    "send_tcp_packet",
-                    {
-                        **endpoints,
-                        "flags": "ack",
-                        "seq": final_ack_data["seq"],
-                        "ack": final_ack_data["ack"],
-                        "payload": control_payload,
-                    },
-                ),
-                "inject first delayed hint after application delivery",
-            )
-            expected_drops += 1
-
-        # Simulate missing more than half a sequence space after consuming the
-        # hint. No observed small hops can retire a persistent slot for us.
-        gap_result = run_netns_scenario(
-            vm,
-            sender_ns,
-            "send_tcp_packet",
-            {
-                **endpoints,
-                "flags": "ack",
-                "seq": (final_ack_data["seq"] + 0x90000000) & 0xFFFFFFFF,
-                "ack": final_ack_data["ack"],
-                "payload": "after-unseen-gap",
-            },
-        )
-        for _ in range(2):
-            later_result = run_netns_scenario(
-                vm,
-                sender_ns,
-                "send_tcp_packet",
-                {
-                    **endpoints,
-                    "flags": "ack",
-                    "seq": final_ack_data["seq"],
-                    "ack": final_ack_data["ack"],
-                    "payload": "wrapped-application",
-                },
-            )
-            assert_completed(later_result, "later application payload sender")
-        replay_receiver_result = replay_receiver.communicate(timeout=25)
-        assert_completed(gap_result, "payload after unobserved half-space gap")
-        assert_completed(replay_receiver_result, "final-ACK replay receiver")
-        replay_data = parse_guest_json(replay_receiver_result.stdout, "final-ACK replay receiver stdout")
-        if received_messages(replay_data) != ["after-unseen-gap", "wrapped-application", "wrapped-application"]:
-            pytest.fail(f"consumed shaping slot hid wrapped application data or duplicates: {replay_data!r}")
-        time.sleep(0.2)
-        replay_stats = read_module_stats(vm)
-        if replay_stats["shaping_payloads_dropped"] != expected_drops:
-            pytest.fail(
-                "a consumed shaping slot must never suppress another candidate: "
-                f"baseline={baseline_stats!r} first={first_stats!r} replay={replay_stats!r}"
-            )
-    finally:
-        if drop_control is not None:
-            drop_control.cleanup(vm)
-        for process in (server, replay_receiver, final_ack_capture):
-            if process is not None and process.proc.poll() is None:
-                process.terminate()
-        cleanup_netns_topology(vm)
+    # Simulate missing more than half a sequence space after the hint was consumed.
+    # No observed small hops can retire a persistent slot for the module.
+    peer.send("ack", "after-unseen-gap", seq=SLOT + 0x90000000)
+    app.expect("after-unseen-gap")
+    for _ in range(2):
+        peer.send("ack", "wrapped-application", seq=SLOT)
+        app.expect("wrapped-application")
+    assert_module_stats(vm, shaping_payloads_dropped=1, flows_created=1, rst_sent=0)
 
 
-def test_handshake_request_loss_does_not_drop_later_payloads(phantun_module, vm):
-    load_managed_module(phantun_module, handshake_request=REQ)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    probe = make_netns_ingress_payload_drop_probe(
-        vm,
-        NS_B,
-        VETH_B,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "src_port": src_port,
-                "dst_addr": NS_ADDR_B,
-                "dst_port": dst_port,
-                "payload": REQ,
-                "comment": "drop_req",
-            }
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_many",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 3,
-        },
-    )
-
-    try:
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["client-0", "client-1", "client-2"],
-                "delay_ms": 400,
-            },
-        )
-        time.sleep(1.25)
-        probe.cleanup(vm)
-        server_result = server.communicate(timeout=15)
-
-        assert_completed(client_result, "request-loss sender")
-        assert_completed(server_result, "request-loss receiver")
-
-        server_data = parse_guest_json(server_result.stdout, "request-loss server stdout")
-        if received_messages(server_data) != ["client-0", "client-1", "client-2"]:
-            pytest.fail(
-                "lost handshake_request must not cause later higher-sequence payloads to be dropped; "
-                f"got {received_messages(server_data)!r}"
-            )
-    finally:
-        probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+def test_handshake_request_loss_does_not_drop_later_payloads(raw_link, vm):
+    app, peer, _ = open_with_slot(raw_link, "request", lost=True)
+    for payload in ("client-1", "client-2"):
+        peer.send_data(payload)
+        app.expect(payload)
+    assert_module_stats(vm, flows_established=1, shaping_payloads_dropped=0, rst_sent=0)
 
 
 @pytest.mark.parametrize("lose_request", [False, True], ids=["response-lost", "both-hints-lost"])
-def test_lost_shaping_hints_allow_reply_without_more_client_data(phantun_module, vm, lose_request):
-    load_managed_module(phantun_module, handshake_request=REQ, handshake_response=RESP)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    probe = make_netns_ingress_payload_drop_probe(
-        vm,
-        NS_A,
-        VETH_A,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "src_port": dst_port,
-                "dst_addr": NS_ADDR_A,
-                "dst_port": src_port,
-                "payload": RESP,
-                "comment": "drop_resp",
-            }
-        ],
-    )
-    request_probe = None
+def test_lost_shaping_hints_allow_reply_without_more_client_data(raw_link, vm, lose_request):
+    app, peer = raw_link(handshake_request=REQ, handshake_response=RESP)
+    synack = peer.half_open(PEER_ISN)
     if lose_request:
-        request_probe = make_netns_ingress_payload_drop_probe(
-            vm,
-            NS_B,
-            VETH_B,
-            [
-                {
-                    "src_addr": NS_ADDR_A,
-                    "src_port": src_port,
-                    "dst_addr": NS_ADDR_B,
-                    "dst_port": dst_port,
-                    "payload": REQ,
-                    "comment": "drop_req",
-                }
-            ],
-        )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_many_reply",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 1,
-            "replies": ["reply-0"],
-            "timeout_sec": 20,
-        },
-    )
+        peer.seq += len(REQ)
+    else:
+        peer.send_data(REQ)
+    peer.send_data("client")
+    app.expect("client")
 
-    try:
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many_recv",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["client-0"],
-                "recv_count": 1,
-                "timeout_sec": 20,
-            },
-            timeout=25,
-        )
-        server_result = server.communicate(timeout=20)
-
-        assert_completed(client_result, "response-loss client")
-        assert_completed(server_result, "response-loss server")
-
-        client_data = parse_guest_json(client_result.stdout, "response-loss client stdout")
-        server_data = parse_guest_json(server_result.stdout, "response-loss server stdout")
-        assert probe.packets(vm, "drop_resp") > 0
-        if request_probe is not None:
-            assert request_probe.packets(vm, "drop_req") > 0
-        if received_messages(server_data) != ["client-0"]:
-            pytest.fail(f"unexpected responder receive set after response loss: {received_messages(server_data)!r}")
-        if reply_messages(client_data) != ["reply-0"]:
-            pytest.fail(
-                "lost shaping hints must not require another client datagram to release replies; "
-                f"got {reply_messages(client_data)!r}"
-            )
-    finally:
-        if request_probe is not None:
-            request_probe.cleanup(vm)
-        if server.proc.poll() is None:
-            server.terminate()
-        probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+    # The peer ignores the response, never acknowledges it, and sends nothing more.
+    response = peer.expect("ack", RESP, seq=synack.seq + 1)
+    peer.drop_pure_acks()
+    app.send("reply")
+    peer.expect("ack", "reply", seq=response.seq + len(RESP), ack=peer.seq)
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, shaping_payloads_dropped=0 if lose_request else 1, flows_established=1, rst_sent=0)
 
 
-def test_completion_releases_handshake_queue_with_lost_response_and_delayed_request(phantun_module, vm):
-    load_managed_module(
-        phantun_module,
-        handshake_request=REQ,
-        handshake_response=RESP,
-        handshake_timeout_ms=30000,
-        handshake_retries=3,
-        keepalive_interval_sec=60,
-    )
-    ensure_netns_topology(vm)
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
+def test_completion_releases_handshake_queue_with_lost_response_and_delayed_request(raw_link, vm):
+    app, peer = raw_link(handshake_request=REQ, handshake_response=RESP)
+    synack = peer.half_open(PEER_ISN)
+    app.send("queued-reply")
+    peer.expect_silence()
+    assert_module_stats(vm, udp_packets_queued=1, flows_established=0)
 
-    src_port, dst_port = PORTS_A[0], PORTS_B[0]
-    forward = {
-        "bind_addr": NS_ADDR_A,
-        "bind_port": src_port,
-        "target_addr": NS_ADDR_B,
-        "target_port": dst_port,
-    }
-    reverse = {
-        "bind_addr": NS_ADDR_B,
-        "bind_port": dst_port,
-        "target_addr": NS_ADDR_A,
-        "target_port": src_port,
-    }
-    processes, probes = [], []
+    # Application data behind the missing request completes the handshake.
+    peer.seq += len(REQ)
+    peer.send_data("opening-data")
+    app.expect("opening-data")
+    peer.expect("ack", RESP, seq=synack.seq + 1)
+    peer.expect("ack", "queued-reply", seq=synack.seq + 1 + len(RESP))
+    peer.drop_pure_acks()
 
-    def drop(namespace, device, endpoints, payload, name):
-        probe = make_netns_ingress_payload_drop_probe(
-            vm,
-            namespace,
-            device,
-            [
-                {
-                    "src_addr": endpoints["bind_addr"],
-                    "src_port": endpoints["bind_port"],
-                    "dst_addr": endpoints["target_addr"],
-                    "dst_port": endpoints["target_port"],
-                    "payload": payload,
-                    "comment": name,
-                }
-            ],
-        )
-        probes.append(probe)
-        return probe
-
-    try:
-        request_drop = drop(NS_B, VETH_B, forward, REQ, "delay_request")
-        opening_drop = drop(NS_B, VETH_B, forward, "opening-data", "hold_completion")
-        response_drop = drop(NS_A, VETH_A, reverse, RESP, "lose_response")
-        capture = spawn_netns_scenario(
-            vm,
-            NS_A,
-            "capture_tcp_packet",
-            {**forward, "payload": REQ, "include_outgoing": True, "timeout_sec": 30},
-        )
-        processes.append(capture)
-        baseline = read_module_stats(vm)
-        client = spawn_netns_scenario(
-            vm,
-            NS_A,
-            "send_many_recv",
-            {**forward, "payloads": ["opening-data"], "recv_count": 1, "timeout_sec": 30},
-        )
-        processes.append(client)
-        result = capture.communicate(timeout=35)
-        assert_completed(result, "capture held completion request")
-        request = parse_guest_json(result.stdout, "held completion request")
-        deadline = time.monotonic() + 10
-        while opening_drop.packets(vm, "hold_completion") == 0:
-            if time.monotonic() >= deadline:
-                pytest.fail("initial application final ACK was not held on ingress")
-            time.sleep(0.05)
-        half_open = read_module_stats(vm)
-        assert half_open["flows_established"] == baseline["flows_established"] + 1
-        assert_completed(
-            run_netns_scenario(vm, NS_B, "send_many", {**reverse, "payloads": ["queued-reply"]}),
-            "queue responder datagram while handshake is incomplete",
-        )
-        queued = read_module_stats(vm)
-        assert queued["udp_packets_queued"] == half_open["udp_packets_queued"] + 1
-        server = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "recv_until_timeout",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "count": 2,
-                "timeout_sec": 30,
-            },
-        )
-        processes.append(server)
-        opening_drop.cleanup(vm)
-        application = {
-            **forward,
-            "flags": "ack",
-            "seq": (request["seq"] + len(REQ)) & 0xFFFFFFFF,
-            "ack": request["ack"],
-            "payload": "opening-data",
-        }
-        assert_completed(
-            run_netns_scenario(vm, NS_A, "send_tcp_packet", application),
-            "complete responder with original application final ACK",
-        )
-        # No new client data, response ACK, or delayed request precedes receipt.
-        result = client.communicate(timeout=35)
-        assert_completed(result, "receive handshake-queued reply despite lost hints")
-        assert reply_messages(parse_guest_json(result.stdout, "handshake-queued reply")) == ["queued-reply"]
-        assert response_drop.packets(vm, "lose_response") > 0
-        assert request_drop.packets(vm, "delay_request") > 0
-        request_drop.cleanup(vm)
-        assert_completed(
-            run_netns_scenario(
-                vm,
-                NS_A,
-                "send_tcp_packet",
-                {**application, "seq": request["seq"], "payload": REQ},
-            ),
-            "deliver first delayed request after queued reply",
-        )
-        assert_completed(
-            run_netns_scenario(
-                vm,
-                NS_A,
-                "send_tcp_packet",
-                {
-                    **application,
-                    "seq": (application["seq"] + len("opening-data")) & 0xFFFFFFFF,
-                    "payload": "after-delayed-hint",
-                },
-            ),
-            "send sentinel after delayed request",
-        )
-        result = server.communicate(timeout=35)
-        assert_completed(result, "application receiver across delayed request")
-        assert received_messages(parse_guest_json(result.stdout, "delayed request receiver")) == [
-            "opening-data",
-            "after-delayed-hint",
-        ]
-        stats = read_module_stats(vm)
-        assert stats["shaping_payloads_dropped"] == baseline["shaping_payloads_dropped"] + 1
-        assert stats["flows_established"] == baseline["flows_established"] + 2
-    finally:
-        for process in processes:
-            if process.proc.poll() is None:
-                process.terminate()
-        for probe in probes:
-            probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+    peer.send("ack", REQ, seq=SLOT)
+    peer.expect("ack", ack=peer.seq)
+    peer.send_data("after-delayed-hint")
+    app.expect("after-delayed-hint")
+    app.expect_nothing()
+    assert_module_stats(vm, shaping_payloads_dropped=1, flows_established=1, rst_sent=0)
 
 
-def test_lost_handshake_request_with_response_enabled_does_not_trigger_rstack(phantun_module, vm):
-    load_managed_module(phantun_module, handshake_request=REQ, handshake_response=RESP)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    drop_request = make_netns_ingress_payload_drop_probe(
-        vm,
-        NS_B,
-        VETH_B,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "src_port": src_port,
-                "dst_addr": NS_ADDR_B,
-                "dst_port": dst_port,
-                "payload": REQ,
-                "comment": "drop_req_with_resp",
-            }
-        ],
-    )
-    rst_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst | ack",
-                "comment": "bad_followup_rst",
-            }
-        ],
-    )
-
-    try:
-        baseline_bad_followup_rst = rst_probe.packets(vm, "bad_followup_rst")
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["client-0"],
-            },
-        )
-        assert_completed(client_result, "response-enabled request-loss sender")
-        time.sleep(0.5)
-
-        if rst_probe.packets(vm, "bad_followup_rst") != baseline_bad_followup_rst:
-            pytest.fail(
-                "lost handshake_request with handshake_response enabled must not turn the "
-                "next initiator payload into a bad final ACK reset"
-            )
-    finally:
-        drop_request.cleanup(vm)
-        rst_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+def test_delayed_handshake_response_control_drop_acks_after_recent_tx(raw_link, vm):
+    app, peer, _ = open_with_slot(raw_link, "response", lost=True)
+    assert_module_stats(vm, shaping_payloads_dropped=0)
+    suppressed = vm.agent.call("stats")["idle_acks_suppressed"]
+    # The module may skip the ACK for data right after sending some itself, but
+    # never the one for a hidden hint.
+    app.send("recent-output")
+    peer.expect("ack", "recent-output")
+    peer.send("ack", RESP, seq=SLOT)
+    peer.expect("ack", ack=peer.seq)
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, shaping_payloads_dropped=1, idle_acks_suppressed=suppressed)
 
 
-def test_delayed_handshake_response_control_drop_acks_after_recent_tx(phantun_module, vm):
-    load_managed_module(phantun_module, handshake_request=REQ, handshake_response=RESP)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    prefix = f"/tmp/phantun-control-drop-ack-{uuid.uuid4().hex}"
-    continue_file = f"{prefix}-continue"
-    inject_config_file = f"{prefix}-inject.json"
-    syn_capture = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-            "payload": "",
-            "timeout_sec": 20,
-        },
-    )
-    synack_capture = spawn_netns_scenario(
-        vm,
-        NS_A,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "target_addr": NS_ADDR_A,
-            "target_port": src_port,
-            "payload": "",
-            "timeout_sec": 20,
-        },
-    )
-    drop_response = make_netns_ingress_payload_drop_probe(
-        vm,
-        NS_A,
-        VETH_A,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "src_port": dst_port,
-                "dst_addr": NS_ADDR_A,
-                "dst_port": src_port,
-                "payload": RESP,
-                "comment": "drop_resp_before_control_inject",
-            }
-        ],
-    )
-    ack_probe = make_netns_output_ipv4_pure_ack_probe(
-        vm,
-        NS_A,
-        NS_ADDR_A,
-        src_port,
-        NS_ADDR_B,
-        dst_port,
-    )
-    server = None
-    client = None
-    try:
-        server = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "recv_many_then_inject_tcp",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "count": 2,
-                "inject_after_count": 2,
-                "inject_config_file": inject_config_file,
-                "barrier_timeout_sec": 12,
-                "timeout_sec": 20,
-            },
-        )
-        client = spawn_netns_scenario(
-            vm,
-            NS_A,
-            "send_many_with_barrier",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["client-0", "client-1"],
-                "continue_file": continue_file,
-                "barrier_timeout_sec": 12,
-                "timeout_sec": 20,
-            },
-        )
-
-        syn_result = syn_capture.communicate(timeout=20)
-        synack_result = synack_capture.communicate(timeout=20)
-        assert_completed(syn_result, "capture initiator SYN")
-        assert_completed(synack_result, "capture responder SYN|ACK")
-        syn_data = parse_guest_json(syn_result.stdout, "captured initiator SYN")
-        synack_data = parse_guest_json(synack_result.stdout, "captured responder SYN|ACK")
-        if (syn_data.get("flags", 0) & 0x12) != 0x02:
-            pytest.fail(f"expected bare SYN, got {syn_data!r}")
-        if (synack_data.get("flags", 0) & 0x12) != 0x12:
-            pytest.fail(f"expected SYN|ACK, got {synack_data!r}")
-
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if drop_response.packets(vm, "drop_resp_before_control_inject") > 0:
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("failed to drop the original handshake_response before delayed injection")
-
-        drop_response.cleanup(vm)
-        baseline_ack = ack_probe.packets(vm, "pure_ipv4_ack")
-        baseline_stats = read_module_stats(vm)
-        inject_config = {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "target_addr": NS_ADDR_A,
-            "target_port": src_port,
-            "flags": "ack",
-            "seq": synack_data["seq"] + 1,
-            "ack": syn_data["seq"] + 1 + len(REQ),
-            "payload": RESP,
-        }
-        write_guest_text(vm, inject_config_file, json.dumps(inject_config))
-        write_guest_text(vm, continue_file, "ready\n")
-
-        client_result = client.communicate(timeout=20)
-        server_result = server.communicate(timeout=20)
-        assert_completed(client_result, "control-drop ACK sender")
-        assert_completed(server_result, "control-drop ACK receiver")
-        client_data = parse_guest_json(client_result.stdout, "control-drop ACK sender stdout")
-        server_data = parse_guest_json(server_result.stdout, "control-drop ACK receiver stdout")
-        if client_data.get("sent") != ["client-0", "client-1"]:
-            pytest.fail(f"control-drop ACK sender sent unexpected payloads: {client_data!r}")
-        if received_messages(server_data) != ["client-0", "client-1"]:
-            pytest.fail(f"control-drop ACK receiver saw unexpected payloads: {server_data!r}")
-        if not server_data.get("injected"):
-            pytest.fail(f"control-drop ACK receiver did not inject delayed response: {server_data!r}")
-
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            final_ack = ack_probe.packets(vm, "pure_ipv4_ack")
-            if final_ack > baseline_ack:
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("delayed control-payload drop did not emit its immediate pure ACK")
-
-        final_stats = read_module_stats(vm)
-        if final_stats["idle_acks_suppressed"] != baseline_stats["idle_acks_suppressed"]:
-            pytest.fail(
-                "control-payload drops must not use the idle ACK suppression path: "
-                f"before={baseline_stats!r} after={final_stats!r}"
-            )
-        expected_drops = baseline_stats["shaping_payloads_dropped"] + 1
-        if final_stats["shaping_payloads_dropped"] != expected_drops:
-            pytest.fail(
-                "delayed handshake_response must be accounted exactly once as a dropped shaping payload: "
-                f"before={baseline_stats!r} after={final_stats!r}"
-            )
-
-    finally:
-        for process in (client, server, syn_capture, synack_capture):
-            if process is not None and process.proc.poll() is None:
-                process.terminate()
-        drop_response.cleanup(vm)
-        ack_probe.cleanup(vm)
-        vm.run(
-            ["rm", "-f", continue_file, inject_config_file],
-            check=False,
-        )
-        cleanup_netns_topology(vm)
+def test_delayed_handshake_request_does_not_regress_ack(raw_link, vm):
+    app, peer, _ = open_with_slot(raw_link, "request", lost=True)
+    peer.send("ack", REQ, seq=SLOT)
+    peer.expect("ack", ack=peer.seq)
+    app.send("reply")
+    peer.expect("ack", "reply", ack=peer.seq)
+    peer.send_data("later")
+    app.expect("later")
+    app.expect_nothing()
+    assert_module_stats(vm, shaping_payloads_dropped=1)
 
 
-def test_delayed_handshake_request_does_not_regress_ack(phantun_module, vm):
-    load_fast_liveness_module(phantun_module, handshake_request=REQ)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-
-    syn_capture = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-            "payload": "",
-            "timeout_sec": 30,
-        },
-    )
-    drop_request = make_netns_ingress_payload_drop_probe(
-        vm,
-        NS_B,
-        VETH_B,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "src_port": src_port,
-                "dst_addr": NS_ADDR_B,
-                "dst_port": dst_port,
-                "payload": REQ,
-                "comment": "drop_delayed_req",
-            }
-        ],
-    )
-    # echo_server receives both msg1 (before injection) and msg2 (after injection)
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "echo_server",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-            "timeout_sec": 30,
-        },
-    )
-
-    try:
-        time.sleep(0.2)
-
-        # Phase 1: send msg1, establishing the flow while REQ is dropped on ingress.
-        client_result_1 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-                "timeout_sec": 15,
-            },
-        )
-        assert_completed(client_result_1, "msg1 echo")
-
-        # Capture the initiator's SYN to learn the ISN for the delayed injection.
-        syn_result = syn_capture.communicate(timeout=30)
-        assert_completed(syn_result, "capture initiator SYN")
-        syn_data = parse_guest_json(syn_result.stdout, "captured initiator SYN")
-        if (syn_data.get("flags", 0) & 0x02) == 0 or (syn_data.get("flags", 0) & 0x10) != 0:
-            pytest.fail(f"expected bare SYN, got {syn_data!r}")
-        if drop_request.packets(vm, "drop_delayed_req") == 0:
-            pytest.fail("failed to drop the original reserved handshake_request")
-
-        # Phase 2: remove the drop rule and inject the delayed REQ at the old
-        # sequence number. If the responder's ACK regresses, it would re-request
-        # already-delivered data, causing duplicates or stalling the connection.
-        drop_request.cleanup(vm)
-        run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "flags": "ack",
-                "seq": syn_data["seq"] + 1,
-                "ack": 1,
-                "payload": REQ,
-            },
-        )
-
-        # Phase 3: send msg2 through the same flow. If the delayed injection
-        # corrupted the responder's ACK state, this would fail or duplicate.
-        client_result_2 = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg2"],
-                "timeout_sec": 15,
-            },
-        )
-        assert_completed(client_result_2, "msg2 echo after delayed REQ")
-
-        server_result = server.communicate(timeout=20)
-        assert_completed(server_result, "echo server")
-        server_data = parse_guest_json(server_result.stdout, "echo server stdout")
-        if received_messages(server_data) != ["msg1", "msg2"]:
-            pytest.fail(
-                f"delayed REQ injection corrupted delivery: "
-                f"expected ['msg1', 'msg2'], got {received_messages(server_data)!r}"
-            )
-    finally:
-        drop_request.cleanup(vm)
-        cleanup_netns_topology(vm)
+def test_unconsumed_shaping_slot_disarms_after_half_space_progress(raw_link, vm):
+    app, peer, _ = open_with_slot(raw_link, "request", lost=True)
+    # Advance the module's ack in two hops of less than half the sequence space, so
+    # that it ends exactly 2^31 past the slot, where the slot is retired.
+    for payload, offset in (("jump1", 0x40000000), ("jump2", 0x80000000)):
+        peer.send("ack", payload, seq=SLOT + offset - len(payload))
+        app.expect(payload)
+    peer.send("ack", "wrapped", seq=SLOT)
+    app.expect("wrapped")
+    assert_module_stats(vm, shaping_payloads_dropped=0, flows_created=1, rst_sent=0)
 
 
-def test_unconsumed_shaping_slot_disarms_after_half_space_progress(phantun_module, vm):
-    # Same shape as load_fast_liveness_module but with a 10s liveness budget: this
-    # test spans several guest round-trips between establishment and the
-    # forged probes, and the 2s recovery deadline can legitimately tear the
-    # flow down during a scheduling stall on slow nested-QEMU runners.
-    phantun_module.load(
-        managed_netns="all",
-        managed_local_ports=MANAGED_LOCAL_PORTS,
-        keepalive_interval_sec=1,
-        keepalive_misses=10,
-        handshake_retries=20,
-        handshake_request=REQ,
-    )
-    ensure_netns_topology(vm)
+def test_duplicate_final_ack_during_responder_completion_is_single_winner(raw_link, vm):
+    app, peer = raw_link(handshake_request=REQ, handshake_response=RESP)
+    synack = peer.half_open(PEER_ISN)
+    peer.transmit([peer.build("ack", REQ)] + [peer.build("ack")] * 5)
+    peer.expect("ack", RESP, seq=synack.seq + 1)
+    peer.drop_pure_acks()
+    peer.expect_silence()
+    assert_module_stats(vm, flows_created=1, flows_established=1, response_payloads_injected=1, rst_sent=0)
 
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-
-    syn_capture = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-            "payload": "",
-            "timeout_sec": 30,
-        },
-    )
-    # Dropping the reserved handshake_request on ingress leaves the responder's
-    # first-payload ignore slot armed at I+1 after the flow is established by
-    # the higher-sequence msg1 packet.
-    drop_request = make_netns_ingress_payload_drop_probe(
-        vm,
-        NS_B,
-        VETH_B,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "src_port": src_port,
-                "dst_addr": NS_ADDR_B,
-                "dst_port": dst_port,
-                "payload": REQ,
-                "comment": "drop_slot_req",
-            }
-        ],
-    )
-    server_1 = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_until_timeout",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 1,
-            "timeout_sec": 15,
-        },
-    )
-
-    try:
-
-        # Phase 1: establish the flow while REQ is dropped on ingress. msg1
-        # received by the application proves the responder is ESTABLISHED and
-        # msg1 was reinjected -- only then is forging safe (a forged packet
-        # reaching a still-SYN_RCVD responder would destroy the flow).
-        client_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["msg1"],
-            },
-        )
-        assert_completed(client_result, "send msg1")
-
-        syn_result = syn_capture.communicate(timeout=30)
-        assert_completed(syn_result, "capture initiator SYN")
-        syn_data = parse_guest_json(syn_result.stdout, "captured initiator SYN")
-        if (syn_data.get("flags", 0) & 0x02) == 0 or (syn_data.get("flags", 0) & 0x10) != 0:
-            pytest.fail(f"expected bare SYN, got {syn_data!r}")
-        drop_seq = (syn_data["seq"] + 1) & 0xFFFFFFFF
-
-        server_1_result = server_1.communicate(timeout=25)
-        assert_completed(server_1_result, "slot server phase 1")
-        payload_1 = parse_guest_json(server_1_result.stdout, "slot server phase 1")
-        if [entry["message"] for entry in payload_1["received"]] != ["msg1"]:
-            pytest.fail(f"phase 1 delivery mismatch: {payload_1!r}")
-        if payload_1["timed_out"] is not False:
-            pytest.fail(f"phase 1 server timed out: {payload_1!r}")
-
-        # Phase 2: fresh listener before any forging so jumps cannot land in a
-        # listener gap between the two sockets.
-        server_2 = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "recv_until_timeout",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "count": 3,
-                "timeout_sec": 25,
-            },
-        )
-
-        if drop_request.packets(vm, "drop_slot_req") == 0:
-            pytest.fail("reserved handshake_request was never seen/dropped; slot is not armed")
-
-        before_controls = read_module_stats(vm)
-        # Advance the responder's ack in two sub-half-space hops so the final
-        # distance from the armed slot is exactly 2**31 (the disarm boundary).
-        for label, offset in (("jump1", 0x40000000), ("jump2", 0x80000000)):
-            jump_result = run_netns_scenario(
-                vm,
-                NS_A,
-                "send_tcp_packet",
-                {
-                    "bind_addr": NS_ADDR_A,
-                    "bind_port": src_port,
-                    "target_addr": NS_ADDR_B,
-                    "target_port": dst_port,
-                    "flags": "ack",
-                    "seq": (drop_seq + offset - len(label)) & 0xFFFFFFFF,
-                    "ack": 1,
-                    "payload": label,
-                },
-            )
-            assert_completed(jump_result, f"inject {label}")
-
-        mid = read_module_stats(vm)
-        assert mid["shaping_payloads_dropped"] == before_controls["shaping_payloads_dropped"]
-        # A payload at the armed sequence itself: with the slot disarmed it
-        # must reach the application instead of being eaten as shaping traffic.
-        # Its payload differs from REQ so the still-installed drop rule does
-        # not match (slot matching is by sequence only).
-        wrapped_result = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "flags": "ack",
-                "seq": drop_seq,
-                "ack": 1,
-                "payload": "wrapped",
-            },
-        )
-        assert_completed(wrapped_result, "inject wrapped payload")
-
-        server_2_result = server_2.communicate(timeout=35)
-        assert_completed(server_2_result, "slot server phase 2")
-        payload_2 = parse_guest_json(server_2_result.stdout, "slot server phase 2")
-        messages = [entry["message"] for entry in payload_2["received"]]
-        if messages != ["jump1", "jump2", "wrapped"]:
-            pytest.fail(f"expected ['jump1', 'jump2', 'wrapped'], got {messages!r}")
-        if payload_2["timed_out"] is not False:
-            pytest.fail(f"phase 2 server timed out: {payload_2!r}")
-        final_stats = read_module_stats(vm)
-        if final_stats["shaping_payloads_dropped"] != mid["shaping_payloads_dropped"]:
-            pytest.fail(
-                f"wrapped payload was eaten as shaping traffic: "
-                f"{mid['shaping_payloads_dropped']} -> {final_stats['shaping_payloads_dropped']}"
-            )
-    finally:
-        drop_request.cleanup(vm)
-        cleanup_netns_topology(vm)
-
-
-def test_duplicate_final_ack_during_responder_completion_is_single_winner(phantun_module, vm):
-    phantun_module.load(
-        managed_netns="all",
-        managed_local_ports=MANAGED_LOCAL_PORTS,
-        keepalive_interval_sec=60,
-        handshake_timeout_ms=800,
-        handshake_retries=20,
-        handshake_request=REQ,
-        handshake_response=RESP,
-    )
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "tc"):
-        cleanup_netns_topology(vm)
-        pytest.skip("tc is not available in the guest")
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[1]
-    dst_port = PORTS_B[1]
-    open_payload = "final-open"
-    capture_final_ack = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-            "payload": REQ,
-            "timeout_sec": 20,
-        },
-    )
-    rst_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst",
-                "comment": "duplicate_final_ack_rst",
-            },
-        ],
-    )
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_many",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 1,
-            "timeout_sec": 20,
-        },
-    )
-
-    try:
-        run_in_netns(vm, NS_A, ["tc", "qdisc", "replace", "dev", VETH_A, "root", "netem", "delay", "150ms"])
-        baseline_stats = read_module_stats(vm)
-        client = spawn_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": [open_payload],
-                "timeout_sec": 20,
-            },
-        )
-
-        final_ack_result = capture_final_ack.communicate(timeout=25)
-        assert_completed(final_ack_result, "capture final ACK handshake request")
-        final_ack_data = parse_guest_json(final_ack_result.stdout, "final ACK handshake request")
-        if final_ack_data.get("flags") & 0x10 == 0:
-            pytest.fail(f"expected captured final ACK, got {final_ack_data!r}")
-
-        baseline_rst = rst_probe.packets(vm, "duplicate_final_ack_rst")
-
-        # Pure final-ACK retries must not complete the generation twice.
-        # Repeated shaping-payload hiding is not a one-shot guarantee.
-        for _ in range(5):
-            duplicate = run_netns_scenario(
-                vm,
-                NS_A,
-                "send_tcp_packet",
-                {
-                    "bind_addr": NS_ADDR_A,
-                    "bind_port": src_port,
-                    "target_addr": NS_ADDR_B,
-                    "target_port": dst_port,
-                    "seq": final_ack_data["seq"],
-                    "ack": final_ack_data["ack"],
-                    "flags": "ack",
-                },
-            )
-            assert_completed(duplicate, "inject duplicate final ACK during completion")
-
-        client_result = client.communicate(timeout=30)
-        server_result = server.communicate(timeout=30)
-        assert_completed(client_result, "duplicate final ACK completion opener")
-        assert_completed(server_result, "duplicate final ACK completion receiver")
-        server_data = parse_guest_json(server_result.stdout, "duplicate final ACK completion receiver stdout")
-        opener_messages = [item["message"] for item in server_data.get("received", [])]
-        if opener_messages != [open_payload]:
-            pytest.fail(f"unexpected opener payloads after duplicate final ACKs: {server_data!r}")
-
-        stats = read_module_stats(vm)
-        if stats["flows_established"] != baseline_stats["flows_established"] + 2:
-            pytest.fail(f"expected both endpoint flows to establish, before={baseline_stats!r} after={stats!r}")
-        if stats["response_payloads_injected"] != baseline_stats["response_payloads_injected"] + 1:
-            pytest.fail(f"expected one injected response, before={baseline_stats!r} after={stats!r}")
-        if rst_probe.packets(vm, "duplicate_final_ack_rst") != baseline_rst:
-            pytest.fail("duplicate final ACK during responder completion should not emit RST")
-        if stats["flows_created"] != baseline_stats["flows_created"] + 2:
-            pytest.fail(
-                f"duplicate final ACKs should not create another flow, before={baseline_stats!r} after={stats!r}"
-            )
-    finally:
-        run_in_netns(vm, NS_A, ["tc", "qdisc", "del", "dev", VETH_A, "root"], check=False)
-        rst_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+    peer.seq += len(REQ)
+    peer.send_data("application")
+    app.expect("application")
+    app.expect_nothing()
