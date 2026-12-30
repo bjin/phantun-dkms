@@ -18,6 +18,7 @@ from helpers import (
     VETH_A,
     VETH_B,
     assert_completed,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_topology,
     load_managed_module,
@@ -34,42 +35,10 @@ from helpers import (
     run_netns_scenario,
     spawn_netns_scenario,
     wait_for_flows_current,
+    wait_for_stat,
+    wait_for_stat_greater,
     write_guest_text,
 )
-
-
-def wait_for_flows_above(vm, baseline, timeout=5):
-    stats = read_module_stats(vm)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if stats["flows_current"] > baseline:
-            return stats
-        time.sleep(0.1)
-        stats = read_module_stats(vm)
-    pytest.fail(f"flows_current did not exceed {baseline}: current={stats!r}")
-
-
-def wait_for_flows_below(vm, baseline, timeout=10):
-    stats = read_module_stats(vm)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if stats["flows_current"] < baseline:
-            return stats
-        time.sleep(0.1)
-        stats = read_module_stats(vm)
-    pytest.fail(f"flows_current did not fall below {baseline}: current={stats!r}")
-
-
-def wait_for_probe_packets(vm, probe, comment, timeout=5):
-    packets = 0
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        packets = probe.packets(vm, comment)
-        if packets > 0:
-            return packets
-        time.sleep(0.1)
-
-    pytest.fail(f"probe {comment!r} did not observe packets: packets={packets}")
 
 
 def test_initial_syn_emit_failure_releases_flow_slot_and_queue(phantun_module, vm):
@@ -214,7 +183,7 @@ def test_responder_synack_emit_failure_does_not_keep_half_open_flow(phantun_modu
             },
         )
         assert_completed(client, "SYN|ACK emit failure sender")
-        wait_for_probe_packets(vm, synack_drop, "drop_synack_local_emit")
+        synack_drop.wait_for(vm, "drop_synack_local_emit")
 
         # Only the initiator's SYN_SENT flow may remain. A responder that could
         # not answer must not keep half-open state for the tuple until its own
@@ -311,7 +280,7 @@ def test_handshake_request_emit_failure_never_sends_application_data(phantun_mod
             },
         )
         assert_completed(first, "request emit failure sender")
-        wait_for_probe_packets(vm, request_drop, "drop_request_local_emit")
+        request_drop.wait_for(vm, "drop_request_local_emit")
 
         # The queued payload would be flushed right behind the request in the
         # same receive path, so a leak is already visible on the wire here.
@@ -410,7 +379,7 @@ def test_handshake_response_emit_failure_tears_down_responder_generation(phantun
             },
         )
         assert_completed(first, "response emit failure sender")
-        wait_for_probe_packets(vm, response_drop, "drop_response_local_emit")
+        response_drop.wait_for(vm, "drop_response_local_emit")
 
         # The responder drops the generation it could not announce. Data the
         # initiator already sent on it hits an unknown tuple and is reset, so
@@ -636,7 +605,7 @@ def test_established_payload_terminal_output_error_tears_down_flow_and_allows_re
         if received_messages(first_data) != ["establish-ok"]:
             pytest.fail(f"expected established first payload before drop, got {first_data!r}")
 
-        wait_for_flows_above(vm, baseline_stats["flows_current"])
+        wait_for_stat_greater(vm, "flows_current", baseline_stats["flows_current"])
         drop_probe = make_netns_output_flag_probe(
             vm,
             NS_A,
@@ -656,7 +625,7 @@ def test_established_payload_terminal_output_error_tears_down_flow_and_allows_re
         write_guest_text(vm, continue_file, "continue\n")
         client_result = client.communicate(timeout=15)
         assert_completed(client_result, "established-send failure sender")
-        wait_for_probe_packets(vm, drop_probe, "drop_established_payload_emit")
+        drop_probe.wait_for(vm, "drop_established_payload_emit")
 
         failure_stats = wait_for_flows_current(vm, baseline_stats["flows_current"])
         translation_failures = (
@@ -768,17 +737,9 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
         )
         assert_completed(client, "queued established-send failure sender")
 
-        queued_stats = read_module_stats(vm)
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if queued_stats["udp_packets_queued"] - initial_stats["udp_packets_queued"] == 1:
-                break
-            time.sleep(0.1)
-            queued_stats = read_module_stats(vm)
-        else:
-            pytest.fail(f"expected one half-open queued UDP skb, got {queued_stats!r}")
+        assert_module_stats(vm, udp_packets_queued=1)
 
-        wait_for_probe_packets(vm, drop_synack, "drop_synack_before_queue_flush")
+        drop_synack.wait_for(vm, "drop_synack_before_queue_flush")
         queued_stats = read_module_stats(vm)
         drop_queued = make_netns_output_flag_probe(
             vm,
@@ -807,7 +768,7 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
 
         drop_synack.cleanup(vm)
         drop_synack = None
-        wait_for_probe_packets(vm, drop_queued, "drop_queued_payload_emit", timeout=6)
+        drop_queued.wait_for(vm, "drop_queued_payload_emit")
 
         failure_stats = read_module_stats(vm)
         translation_failures = (
@@ -818,7 +779,7 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
         if failure_stats["rst_sent"] != queued_stats["rst_sent"]:
             pytest.fail(f"queued established-send failure must not emit RST, got {failure_stats!r}")
 
-        wait_for_flows_below(vm, queued_stats["flows_current"])
+        wait_for_stat(vm, "flows_current", "<=", queued_stats["flows_current"] - 1)
 
         write_guest_text(vm, server_stop_file, "stop\n")
         server_result = server.communicate(timeout=12)

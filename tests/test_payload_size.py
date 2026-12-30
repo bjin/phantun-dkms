@@ -1,11 +1,8 @@
 """Payload size limits, path MTU, and UDP GSO segmentation on established flows."""
 
-import time
-
 import pytest
 
 from helpers import (
-    MANAGED_LOCAL_PORTS,
     NS6_ADDR_A,
     NS6_ADDR_B,
     NS_A,
@@ -17,21 +14,19 @@ from helpers import (
     VETH_A,
     VETH_B,
     assert_completed,
-    assert_receiver_messages,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_topology,
     load_managed_module,
-    make_netns_output_flag_probe,
-    make_netns_prerouting_flag_drop_probe,
     parse_guest_json,
     read_module_stat,
-    read_module_stats,
-    require_guest_command,
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_stat_greater,
+    wait_for_stat,
 )
+
+PEER_ISN = 4095
 
 
 def test_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
@@ -69,11 +64,7 @@ def test_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
         )
         assert_completed(warmup, "GSO warm-up sender")
 
-        deadline = time.time() + 5
-        while read_module_stat(vm, "flows_established") == 0:
-            if time.time() >= deadline:
-                pytest.fail("warm-up datagram did not establish the flow")
-            time.sleep(0.1)
+        wait_for_stat(vm, "flows_established", ">=", 1)
 
         gso = run_netns_scenario(
             vm,
@@ -140,11 +131,7 @@ def test_ipv6_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
         )
         assert_completed(warmup, "IPv6 GSO warm-up sender")
 
-        deadline = time.time() + 5
-        while read_module_stat(vm, "flows_established") == 0:
-            if time.time() >= deadline:
-                pytest.fail("IPv6 warm-up datagram did not establish the flow")
-            time.sleep(0.1)
+        wait_for_stat(vm, "flows_established", ">=", 1)
 
         gso = run_netns_scenario(
             vm,
@@ -175,359 +162,44 @@ def test_ipv6_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
         cleanup_netns_topology(vm)
 
 
-def test_oversized_outbound_udp_is_dropped_without_tearing_down_flow(phantun_module, vm):
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS)
-    ensure_netns_topology(vm)
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    oversized_payload = "X" * 1470
-    baseline_stats = read_module_stats(vm)
-    server = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_many",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 2,
-            "timeout_sec": 20,
-        },
-    )
-
-    try:
-        client = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["first", oversized_payload, "second"],
-                "delay_ms": 300,
-            },
-            timeout=20,
-        )
-        server_result = server.communicate(timeout=20)
-        assert_completed(client, "oversized outbound UDP client")
-        assert_completed(server_result, "oversized outbound UDP server")
-
-        server_data = parse_guest_json(server_result.stdout, "oversized outbound UDP server stdout")
-        if [entry["message"] for entry in server_data.get("received", [])] != ["first", "second"]:
-            pytest.fail(f"oversized outbound UDP was delivered or flow did not recover: {server_data!r}")
-
-        stats = read_module_stats(vm)
-        if stats["oversized_payloads_dropped"] != baseline_stats["oversized_payloads_dropped"] + 1:
-            pytest.fail(f"expected one oversized outbound drop: before={baseline_stats!r} after={stats!r}")
-        if stats["udp_packets_dropped"] != baseline_stats["udp_packets_dropped"] + 1:
-            pytest.fail(f"expected one outbound UDP drop: before={baseline_stats!r} after={stats!r}")
-        if stats["rst_sent"] != baseline_stats["rst_sent"]:
-            pytest.fail(
-                f"oversized outbound UDP must not tear down flow with RST: before={baseline_stats!r} after={stats!r}"
-            )
-    finally:
-        cleanup_netns_topology(vm)
+def test_oversized_outbound_udp_is_dropped_without_tearing_down_flow(raw_link, vm):
+    app, peer = raw_link()
+    app.send("first")
+    peer.accept(PEER_ISN, final_payload="first")
+    app.send("X" * 1470)
+    peer.expect_silence()
+    assert_module_stats(vm, oversized_payloads_dropped=1, udp_packets_dropped=1, flows_current=1)
+    app.send("second")
+    peer.expect("ack", "second", seq=peer.ack)
+    assert_module_stats(vm, flows_created=1, rst_sent=0)
 
 
-def test_path_mtu_payload_drop_keeps_established_flow_alive(phantun_module, vm):
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS)
-    ensure_netns_topology(vm)
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    receiver = spawn_netns_scenario(
-        vm,
-        NS_B,
-        "recv_until_timeout",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "count": 3,
-            "timeout_sec": 2,
-        },
-    )
-    baseline_stats = read_module_stats(vm)
-
-    try:
-        opener = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["open"],
-            },
-        )
-        assert_completed(opener, "path-MTU opener")
-        established_stats = wait_for_stat_greater(
-            vm,
-            "flows_established",
-            baseline_stats["flows_established"],
-        )
-
-        run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "1300"])
-        run_in_netns(
-            vm,
-            NS_A,
-            ["ip", "route", "replace", f"{NS_ADDR_B}/32", "dev", VETH_A, "mtu", "lock", "1300"],
-        )
-
-        too_large = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["X" * 1350],
-            },
-        )
-        assert_completed(too_large, "path-MTU oversized sender")
-        time.sleep(0.2)
-
-        after_drop = read_module_stats(vm)
-        if after_drop["oversized_payloads_dropped"] != established_stats["oversized_payloads_dropped"] + 1:
-            pytest.fail(f"path-MTU drop stats mismatch: before={established_stats!r} after={after_drop!r}")
-        if after_drop["rst_sent"] != established_stats["rst_sent"]:
-            pytest.fail(f"path-MTU drop must not send RST: before={established_stats!r} after={after_drop!r}")
-        if after_drop["flows_established"] != established_stats["flows_established"]:
-            pytest.fail(f"path-MTU drop must not re-establish flow: before={established_stats!r} after={after_drop!r}")
-
-        small = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["Y" * 1200],
-            },
-        )
-        assert_completed(small, "path-MTU survivor sender")
-
-        receiver_result = receiver.communicate(timeout=6)
-        assert_receiver_messages(receiver_result, ["open", "Y" * 1200], "path-MTU receiver", True)
-    finally:
-        run_in_netns(vm, NS_A, ["ip", "route", "del", f"{NS_ADDR_B}/32", "dev", VETH_A], check=False)
-        run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "1500"], check=False)
-        receiver.terminate()
-        cleanup_netns_topology(vm)
+def test_path_mtu_payload_drop_keeps_established_flow_alive(raw_link, vm):
+    app, peer = raw_link()
+    app.send("open")
+    peer.accept(PEER_ISN, final_payload="open")
+    run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "1300"])
+    run_in_netns(vm, NS_A, ["ip", "route", "replace", f"{NS_ADDR_B}/32", "dev", VETH_A, "mtu", "lock", "1300"])
+    app.send("X" * 1350)
+    peer.expect_silence()
+    assert_module_stats(vm, oversized_payloads_dropped=1, flows_current=1)
+    app.send("Y" * 1200)
+    # DESIGN 7.4: the sequence space of the refused payload is not reused.
+    peer.expect("ack", "Y" * 1200)
+    assert_module_stats(vm, flows_created=1, flows_established=1, rst_sent=0)
 
 
-def test_oversized_established_payload_is_rejected_and_counted(phantun_module, vm):
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "3000"])
-    run_in_netns(vm, NS_B, ["ip", "link", "set", VETH_B, "mtu", "3000"])
-    oversize_payload = "X" * 2000
-    capture = spawn_netns_scenario(
-        vm,
-        NS_A,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "target_addr": NS_ADDR_A,
-            "target_port": src_port,
-            "payload": "msg1",
-            "timeout_sec": 15,
-        },
-    )
-    rst_probe = make_netns_output_flag_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "rst | ack",
-                "comment": "oversized_est_rst",
-            }
-        ],
-    )
-    receiver = spawn_netns_scenario(
-        vm,
-        NS_A,
-        "recv_many",
-        {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "count": 1,
-            "timeout_sec": 15,
-        },
-    )
-    baseline_stats = read_module_stats(vm)
-
-    try:
-        sender_result = run_netns_scenario(
-            vm,
-            NS_B,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "target_addr": NS_ADDR_A,
-                "target_port": src_port,
-                "payloads": ["msg1"],
-            },
-        )
-        receiver_result = receiver.communicate(timeout=15)
-        capture_result = capture.communicate(timeout=15)
-
-        assert_completed(sender_result, "oversized established sender")
-        assert_completed(receiver_result, "oversized established receiver")
-        assert_completed(capture_result, "oversized established capture")
-
-        captured = parse_guest_json(capture_result.stdout, "oversized established capture stdout")
-        baseline_rst = rst_probe.packets(vm, "oversized_est_rst")
-
-        run_netns_scenario(
-            vm,
-            NS_B,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "target_addr": NS_ADDR_A,
-                "target_port": src_port,
-                "flags": "ack",
-                "seq": captured["seq"] + len("msg1"),
-                "ack": captured["ack"],
-                "payload": oversize_payload,
-            },
-        )
-        time.sleep(0.2)
-
-        stats_after = read_module_stats(vm)
-        if rst_probe.packets(vm, "oversized_est_rst") <= baseline_rst:
-            pytest.fail("oversized established payload should trigger RST|ACK")
-        if stats_after["oversized_payloads_dropped"] <= baseline_stats["oversized_payloads_dropped"]:
-            pytest.fail(
-                f"oversized established payload should increment oversized drop stats: before={baseline_stats!r} after={stats_after!r}"
-            )
-    finally:
-        rst_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
-
-
-def test_oversized_final_ack_payload_is_rejected_and_counted(phantun_module, vm):
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS)
-    ensure_netns_topology(vm)
-
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    oversize_payload = "X" * 2000
-    drop_synack = make_netns_prerouting_flag_drop_probe(
-        vm,
-        NS_A,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "src_port": dst_port,
-                "dst_addr": NS_ADDR_A,
-                "dst_port": src_port,
-                "flags_expr": "syn | ack",
-                "comment": "drop_oversized_synack",
-            }
-        ],
-    )
-    run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "3000"])
-    run_in_netns(vm, NS_B, ["ip", "link", "set", VETH_B, "mtu", "3000"])
-    synack_capture = spawn_netns_scenario(
-        vm,
-        NS_A,
-        "capture_tcp_packet",
-        {
-            "bind_addr": NS_ADDR_B,
-            "bind_port": dst_port,
-            "target_addr": NS_ADDR_A,
-            "target_port": src_port,
-            "payload": "",
-            "timeout_sec": 10,
-        },
-    )
-    rst_probe = make_netns_output_flag_probe(
-        vm,
-        NS_B,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "rst | ack",
-                "comment": "oversized_final_rst",
-            }
-        ],
-    )
-    baseline_stats = read_module_stats(vm)
-
-    try:
-        run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "flags": "syn",
-                "seq": 4095,
-            },
-        )
-        synack_result = synack_capture.communicate(timeout=10)
-        assert_completed(synack_result, "oversized final synack capture")
-        synack_data = parse_guest_json(synack_result.stdout, "oversized final synack stdout")
-        baseline_rst = rst_probe.packets(vm, "oversized_final_rst")
-
-        run_netns_scenario(
-            vm,
-            NS_A,
-            "send_tcp_packet",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "flags": "ack",
-                "seq": 4096,
-                "ack": synack_data["seq"] + 1,
-                "payload": oversize_payload,
-            },
-        )
-        time.sleep(0.2)
-
-        stats_after = read_module_stats(vm)
-        if rst_probe.packets(vm, "oversized_final_rst") <= baseline_rst:
-            pytest.fail("oversized final ACK payload should trigger RST|ACK")
-        if stats_after["oversized_payloads_dropped"] <= baseline_stats["oversized_payloads_dropped"]:
-            pytest.fail(
-                f"oversized final ACK payload should increment oversized drop stats: before={baseline_stats!r} after={stats_after!r}"
-            )
-    finally:
-        drop_synack.cleanup(vm)
-        rst_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+@pytest.mark.parametrize("state", ["established", "final_ack"])
+def test_oversized_inbound_payload_is_rejected_and_counted(raw_link, vm, state):
+    app, peer = raw_link()
+    for namespace, device in ((NS_A, VETH_A), (NS_B, VETH_B)):
+        run_in_netns(vm, namespace, ["ip", "link", "set", device, "mtu", "3000"])
+    if state == "established":
+        peer.open(PEER_ISN)
+    else:
+        peer.half_open(PEER_ISN)
+    peer.send_data("X" * 2000)
+    peer.expect("rst|ack")
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, oversized_payloads_dropped=1, tcp_protocol_rejected=1, flows_current=0)

@@ -1,9 +1,8 @@
 """skb metadata (mark, DSCP, traffic class, UID, oif) on fake TCP and the flow route cache."""
 
-import time
-
 import pytest
 
+from endpoints import UdpSocket
 from helpers import (
     MANAGED_LOCAL_PORTS,
     NS6_ADDR_A,
@@ -19,6 +18,7 @@ from helpers import (
     VETH_B,
     VETH_B_ALT,
     assert_completed,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_second_path,
     ensure_netns_topology,
@@ -874,13 +874,7 @@ def test_netns_half_open_responder_retransmit_uses_queued_udp_metadata(phantun_m
         )
         assert_completed(opener, "half-open metadata opener")
 
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if drop_synack.packets(vm, "drop_half_open_synack") > 0:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail("responder did not emit the initial SYN|ACK before queueing UDP")
+        drop_synack.wait_for(vm, "drop_half_open_synack")
         queued = run_netns_scenario(
             vm,
             NS_B,
@@ -923,14 +917,7 @@ def test_netns_half_open_responder_retransmit_uses_queued_udp_metadata(phantun_m
         )
         assert_completed(dropped, "half-open metadata queue-full sender")
 
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if synack_probe.packets(vm, "inbound_marked_synack") > 0:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail("SYN|ACK retransmit did not use queued outbound UDP metadata")
-
+        synack_probe.wait_for(vm, "inbound_marked_synack")
         if latest_mark_setter.packets(vm, "mark_udp_before_phantun") == 0:
             pytest.fail("test mark rule did not see queue-full responder UDP before phantun")
     finally:
@@ -941,191 +928,24 @@ def test_netns_half_open_responder_retransmit_uses_queued_udp_metadata(phantun_m
         cleanup_netns_topology(vm)
 
 
-def test_netns_collision_loser_retransmit_preserves_outbound_metadata(phantun_module, vm):
-    phantun_module.load(
-        managed_netns="all",
-        managed_local_ports=MANAGED_LOCAL_PORTS,
-        handshake_timeout_ms=300,
-        handshake_retries=10,
+def test_netns_collision_loser_retransmit_preserves_outbound_metadata(raw_link, vm):
+    mark, tos = 0x41, 0x10
+    app, peer = raw_link(handshake_timeout_ms=300, handshake_retries=10)
+    app.close()
+    app = UdpSocket(vm, peer.module, peer.local, mark=mark, tos=tos)
+    synack_probe = make_netns_output_synack_reply_scope_probe(
+        vm, NS_A, *peer.module[2:], *peer.local[2:], mark, dscp=tos >> 2
     )
-    ensure_netns_topology(vm)
+    app.send("queued")
+    syn = peer.expect("syn")
+    assert syn.tos == tos
+    if syn.seq == 0:
+        pytest.skip("random initiator ISN is zero; no lower collision ISN exists")
 
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
-
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    mark_a = 0x41
-    mark_b = 0x42
-    initial_stats = read_module_stats(vm)
-
-    mark_setter_a = make_netns_output_udp_mark_set_probe(
-        vm,
-        NS_A,
-        NS_ADDR_A,
-        src_port,
-        NS_ADDR_B,
-        dst_port,
-        mark_a,
-    )
-    mark_setter_b = make_netns_output_udp_mark_set_probe(
-        vm,
-        NS_B,
-        NS_ADDR_B,
-        dst_port,
-        NS_ADDR_A,
-        src_port,
-        mark_b,
-    )
-    marked_synack_a = make_netns_output_synack_reply_scope_probe(
-        vm,
-        NS_A,
-        NS_ADDR_A,
-        src_port,
-        NS_ADDR_B,
-        dst_port,
-        mark_a,
-        0,
-    )
-    marked_synack_b = make_netns_output_synack_reply_scope_probe(
-        vm,
-        NS_B,
-        NS_ADDR_B,
-        dst_port,
-        NS_ADDR_A,
-        src_port,
-        mark_b,
-        0,
-    )
-    drop_initial_syn_a = make_netns_ingress_flag_drop_probe(
-        vm,
-        NS_A,
-        VETH_A,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "syn",
-                "comment": "drop_initial_syn_a",
-            }
-        ],
-    )
-    drop_initial_syn_b = make_netns_ingress_flag_drop_probe(
-        vm,
-        NS_B,
-        VETH_B,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "syn",
-                "comment": "drop_initial_syn_b",
-            }
-        ],
-    )
-    drop_immediate_synack_a = make_netns_ingress_flag_drop_probe(
-        vm,
-        NS_A,
-        VETH_A,
-        [
-            {
-                "src_addr": NS_ADDR_B,
-                "dst_addr": NS_ADDR_A,
-                "src_port": dst_port,
-                "dst_port": src_port,
-                "flags_expr": "syn|ack",
-                "comment": "drop_immediate_synack_a",
-            }
-        ],
-    )
-    drop_immediate_synack_b = make_netns_ingress_flag_drop_probe(
-        vm,
-        NS_B,
-        VETH_B,
-        [
-            {
-                "src_addr": NS_ADDR_A,
-                "dst_addr": NS_ADDR_B,
-                "src_port": src_port,
-                "dst_port": dst_port,
-                "flags_expr": "syn|ack",
-                "comment": "drop_immediate_synack_b",
-            }
-        ],
-    )
-
-    vm.run(["ip", "netns", "exec", NS_A, "tc", "qdisc", "add", "dev", VETH_A, "root", "netem", "delay", "150ms"])
-    vm.run(["ip", "netns", "exec", NS_B, "tc", "qdisc", "add", "dev", VETH_B, "root", "netem", "delay", "150ms"])
-
-    try:
-        client_a = spawn_netns_scenario(
-            vm,
-            NS_A,
-            "simultaneous_exchange",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payload": "pingA",
-            },
-        )
-        client_b = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "simultaneous_exchange",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "target_addr": NS_ADDR_A,
-                "target_port": src_port,
-                "payload": "pingB",
-            },
-        )
-
-        time.sleep(0.55)
-        drop_initial_syn_a.cleanup(vm)
-        drop_initial_syn_b.cleanup(vm)
-        time.sleep(0.45)
-        drop_immediate_synack_a.cleanup(vm)
-        drop_immediate_synack_b.cleanup(vm)
-
-        res_a = client_a.communicate(timeout=15)
-        res_b = client_b.communicate(timeout=15)
-        assert_completed(res_a, "collision metadata client A")
-        assert_completed(res_b, "collision metadata client B")
-
-        data_a = parse_guest_json(res_a.stdout, "collision metadata client A")
-        data_b = parse_guest_json(res_b.stdout, "collision metadata client B")
-        if data_a.get("received") != "pingB":
-            pytest.fail(f"client A unexpected collision reply: {data_a.get('received')!r}")
-        if data_b.get("received") != "pingA":
-            pytest.fail(f"client B unexpected collision reply: {data_b.get('received')!r}")
-
-        final_stats = read_module_stats(vm)
-        if final_stats["collisions_lost"] - initial_stats["collisions_lost"] != 1:
-            pytest.fail(f"expected exactly one collision loss, got stats {final_stats!r}")
-
-        marked_retransmits = marked_synack_a.packets(vm, "inbound_marked_synack") + marked_synack_b.packets(
-            vm,
-            "inbound_marked_synack",
-        )
-        if marked_retransmits == 0:
-            pytest.fail("collision-loser SYN|ACK retransmit did not preserve queued outbound metadata")
-    finally:
-        mark_setter_a.cleanup(vm)
-        mark_setter_b.cleanup(vm)
-        marked_synack_a.cleanup(vm)
-        marked_synack_b.cleanup(vm)
-        drop_initial_syn_a.cleanup(vm)
-        drop_initial_syn_b.cleanup(vm)
-        drop_immediate_synack_a.cleanup(vm)
-        drop_immediate_synack_b.cleanup(vm)
-        vm.run(["ip", "netns", "exec", NS_A, "tc", "qdisc", "del", "dev", VETH_A, "root", "netem"], check=False)
-        vm.run(["ip", "netns", "exec", NS_B, "tc", "qdisc", "del", "dev", VETH_B, "root", "netem"], check=False)
-        cleanup_netns_topology(vm)
+    # The lower ISN wins, so the module turns into the responder. Its first SYN|ACK
+    # answers the peer's packet; only retransmissions depend on the local policy.
+    peer.half_open(syn.seq - 4095)
+    retransmitted = peer.expect("syn|ack")
+    assert retransmitted.tos == tos
+    assert synack_probe.packets(vm, "inbound_marked_synack") > 0
+    assert_module_stats(vm, collisions_lost=1, collisions_won=0, flows_established=0)

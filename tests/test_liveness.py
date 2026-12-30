@@ -1,6 +1,5 @@
 """Keepalive liveness timeouts and idle ACK generation."""
 
-import time
 import uuid
 from contextlib import contextmanager
 from math import floor
@@ -21,6 +20,7 @@ from helpers import (
     VETH_A,
     VETH_B,
     assert_completed,
+    assert_module_stats,
     cleanup_netns_topology,
     ensure_netns_topology,
     load_fast_liveness_module,
@@ -36,7 +36,6 @@ from helpers import (
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_guest_file,
     wait_for_stat_greater,
     write_guest_text,
 )
@@ -118,20 +117,9 @@ def test_liveness_timeout_recovers(phantun_module, vm):
             ],
         )
 
-        # The 2s liveness deadline is driven by delayed GC work. Poll for the
-        # contract change instead of sleeping a fixed interval: once local
-        # liveness fails, the old generation should emit at least one RST before
-        # recovery opens a replacement generation.
-        deadline = time.time() + 8.0
-        rst_packets = 0
-        while time.time() < deadline:
-            rst_packets = keepalive_probe.packets(vm, "liveness_rst") - baseline_rst
-            if rst_packets > 0:
-                break
-            time.sleep(0.1)
-
-        if rst_packets <= 0:
-            pytest.fail("expected local RST after liveness teardown, got none")
+        # Once local liveness fails, the old generation should emit at least one RST
+        # before recovery opens a replacement generation.
+        keepalive_probe.wait_for(vm, "liveness_rst", baseline_rst + 1)
         stats_after_liveness = read_module_stats(vm)
         rst_sent = stats_after_liveness["rst_sent"] - baseline_rst_sent
         if rst_sent <= 0:
@@ -250,142 +238,37 @@ def test_liveness_reinitiates_flow_with_queued_packet(phantun_module, vm):
         cleanup_netns_topology(vm)
 
 
-def test_netns_recent_bidirectional_payload_suppresses_idle_ack(phantun_module, vm):
-    load_managed_module(phantun_module)
-    ensure_netns_topology(vm)
+def test_recent_payload_output_suppresses_idle_ack(raw_link, vm):
+    window_sec = 0.25
+    app, peer = raw_link()
+    peer.open(4095)
+    peer.send_data("receive-only")
+    app.expect("receive-only")
+    peer.expect("ack", ack=peer.seq)
+    assert_module_stats(vm, idle_acks_suppressed=0)
 
-    if not require_guest_command(vm, "nft"):
-        cleanup_netns_topology(vm)
-        pytest.skip("nft is not available in the guest")
+    # Data that arrives right after local output needs no ACK of its own. If a slow
+    # guest misses the window, the ACK's timestamp proves it, and we try again.
+    for _ in range(10):
+        app.send("output")
+        output = peer.expect("ack", "output")
+        peer.send_data("immediate")
+        app.expect("immediate")
+        peer.barrier()
+        if not peer.queue:
+            break
+        late = peer.expect("ack", ack=peer.seq)
+        assert late.time - output.time >= window_sec - 0.02, "ACK was not suppressed inside the window"
+    else:
+        pytest.fail("the guest never answered within the suppression window")
+    assert_module_stats(vm, idle_acks_suppressed=1)
 
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
-    prefix = f"/tmp/phantun_ack_suppress_{uuid.uuid4().hex}"
-    first_received = f"{prefix}_first_received"
-    send_reply = f"{prefix}_send_reply"
-    immediate_received = f"{prefix}_immediate_received"
-    send_delayed = f"{prefix}_send_delayed"
-    ack_probe = make_netns_output_ipv4_pure_ack_probe(
-        vm,
-        NS_B,
-        NS_ADDR_B,
-        dst_port,
-        NS_ADDR_A,
-        src_port,
-    )
-    server = None
-    client = None
-
-    try:
-        server = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "ack_suppression_barrier_server",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "timeout_sec": 20,
-                "first_received_file": first_received,
-                "send_reply_file": send_reply,
-                "immediate_received_file": immediate_received,
-                "barrier_timeout_sec": 12,
-                "reply_delay_ms": 400,
-                "reply_payload": "reply",
-            },
-        )
-
-        pure_before = ack_probe.packets(vm, "pure_ipv4_ack")
-        stats_before = read_module_stats(vm)
-        client = spawn_netns_scenario(
-            vm,
-            NS_A,
-            "ack_suppression_barrier_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "timeout_sec": 20,
-                "payloads": ["receive-only", "immediate", "delayed"],
-                "send_delayed_file": send_delayed,
-                "barrier_timeout_sec": 12,
-                "delayed_payload_delay_ms": 400,
-            },
-        )
-
-        wait_for_guest_file(vm, first_received, timeout=10)
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            pure_after_receive_only = ack_probe.packets(vm, "pure_ipv4_ack")
-            if pure_after_receive_only > pure_before:
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("receive-only established payload did not emit a pure ACK")
-
-        stats_after_receive_only = read_module_stats(vm)
-        if stats_after_receive_only["idle_acks_suppressed"] != stats_before["idle_acks_suppressed"]:
-            pytest.fail(
-                "receive-only established payload should not suppress its ACK: "
-                f"before={stats_before!r} after={stats_after_receive_only!r}"
-            )
-
-        write_guest_text(vm, send_reply, "ready\n")
-        wait_for_guest_file(vm, immediate_received, timeout=10)
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            stats_after_immediate = read_module_stats(vm)
-            if stats_after_immediate["idle_acks_suppressed"] > stats_after_receive_only["idle_acks_suppressed"]:
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("recent bidirectional payload did not increment idle_acks_suppressed")
-
-        pure_after_immediate = ack_probe.packets(vm, "pure_ipv4_ack")
-        if pure_after_immediate != pure_after_receive_only:
-            pytest.fail(
-                "recent bidirectional payload should suppress the pure ACK: "
-                f"receive_only={pure_after_receive_only} immediate={pure_after_immediate}"
-            )
-
-        write_guest_text(vm, send_delayed, "ready\n")
-        server_result = server.communicate(timeout=20)
-        client_result = client.communicate(timeout=20)
-        assert_completed(server_result, "ACK suppression barrier receiver")
-        assert_completed(client_result, "ACK suppression barrier sender")
-
-        server_data = parse_guest_json(server_result.stdout, "ACK suppression receiver stdout")
-        client_data = parse_guest_json(client_result.stdout, "ACK suppression sender stdout")
-        if [entry["message"] for entry in server_data.get("received", [])] != [
-            "receive-only",
-            "immediate",
-            "delayed",
-        ]:
-            pytest.fail(f"ACK suppression receiver saw unexpected payloads: {server_data!r}")
-        if [entry["message"] for entry in client_data.get("replies", [])] != ["reply"]:
-            pytest.fail(f"ACK suppression sender saw unexpected replies: {client_data!r}")
-
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            pure_after_delayed = ack_probe.packets(vm, "pure_ipv4_ack")
-            if pure_after_delayed > pure_after_immediate:
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("payload outside ACK suppression window did not emit a pure ACK")
-
-        stats_after_delayed = read_module_stats(vm)
-        if stats_after_delayed["idle_acks_suppressed"] != stats_after_immediate["idle_acks_suppressed"]:
-            pytest.fail(
-                "payload outside ACK suppression window should not increment suppressed ACK stats: "
-                f"immediate={stats_after_immediate!r} delayed={stats_after_delayed!r}"
-            )
-    finally:
-        for process in (client, server):
-            if process is not None and process.proc.poll() is None:
-                process.terminate()
-        ack_probe.cleanup(vm)
-        cleanup_netns_topology(vm)
+    vm.run(["sleep", str(2 * window_sec)])
+    peer.send_data("delayed")
+    app.expect("delayed")
+    peer.expect("ack", ack=peer.seq)
+    peer.expect_silence()
+    assert_module_stats(vm, idle_acks_suppressed=1)
 
 
 @contextmanager

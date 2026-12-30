@@ -1,6 +1,5 @@
 """Coexistence with netfilter/conntrack policy, reinjection cookies, and forwarding."""
 
-import time
 import uuid
 
 import pytest
@@ -562,7 +561,7 @@ def test_forwarded_fake_tcp_is_not_owned_in_prerouting(phantun_module, vm):
                 "seq": 4095,
             },
         )
-        time.sleep(0.5)
+        # Once the SYN has arrived in NS_B, the router has already decided about it.
         capture_result = dst_capture.communicate(timeout=10)
 
         if router_pre.packets(vm, "forwarded_syn_seen") == 0:
