@@ -513,9 +513,7 @@ int pht_flow_table_init(struct pht_flow_table *table, struct net *net,
     return 0;
 }
 
-static void pht_flow_detach_all(struct pht_flow_table *table, struct list_head *expired)
-
-{
+static void pht_flow_unhash_all(struct pht_flow_table *table, struct list_head *expired) {
     unsigned int i;
 
     for (i = 0; i < PHT_FLOW_BUCKETS; i++) {
@@ -704,7 +702,7 @@ void pht_flow_table_destroy(struct pht_flow_table *table) {
 
     cancel_delayed_work_sync(&table->gc_work);
     flush_work(&table->finalize_work);
-    pht_flow_detach_all(table, &expired);
+    pht_flow_unhash_all(table, &expired);
     pht_flow_retired_purge_all(table);
 
     list_for_each_entry_safe(flow, tmp, &expired, gc_node) {
@@ -1168,8 +1166,8 @@ int pht_flow_yield_initiator(struct pht_flow_table *table, struct pht_flow *old_
         goto out_old;
 
     /* Completion sets ESTABLISHED before releasing its charge. Revalidate and
-     * retire under the old lock to exclude that race; the admission lock
-     * serializes token ownership with every untrack path.
+     * end the old generation under its lock to exclude that race; the admission
+     * lock serializes token ownership with every untrack path.
      */
     spin_lock(&table->half_open_lock);
     if (old_flow->half_open_origin != PHT_HALF_OPEN_LOCAL) {
@@ -1220,12 +1218,12 @@ out_old:
     return -EAGAIN;
 }
 
-/* Idempotent detach: once a flow leaves the table, mark it DEAD immediately
- * so later lookups cannot use the generation. The table-owned reference is
- * transferred to finalize_work because timer_shutdown_sync() may block and
- * packet hooks must not sleep.
+/* Idempotent teardown without a retired record. Mark the flow DEAD before it
+ * leaves the table so lookups cannot use the generation. The table-owned
+ * reference is transferred to finalize_work because timer_shutdown_sync() may
+ * block and packet hooks must not sleep.
  */
-void pht_flow_detach(struct pht_flow *flow) {
+void pht_flow_discard(struct pht_flow *flow) {
     if (!flow || !flow->table)
         return;
 
@@ -1242,7 +1240,7 @@ void pht_flow_detach(struct pht_flow *flow) {
  * GFP_ATOMIC cache allocation fails, keep a hashed DEAD tombstone so reopen ISN
  * selection still has a durable previous-generation sequence source.
  */
-void pht_flow_remove(struct pht_flow *flow) {
+void pht_flow_retire(struct pht_flow *flow) {
     struct pht_retired_flow *retired;
     struct pht_flow_table *table;
     struct pht_flow_bucket *bucket;

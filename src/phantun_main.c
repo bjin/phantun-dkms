@@ -571,7 +571,7 @@ enum phantun_send_result {
      */
     PHT_SEND_DROPPED,
     /* The datagram could not be translated or sent, for a reason that is not
-     * transient. The flow has been removed.
+     * transient. The flow has been retired.
      */
     PHT_SEND_FATAL,
 };
@@ -670,7 +670,7 @@ phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pa
     pht_pr_warn_rl("failed to emit fake-TCP payload for established flow: %d\n", ret);
     if (immediate)
         pht_flow_send_control(flow, PHT_CONTROL_SEND_FAILURE_RST, NULL);
-    pht_flow_remove(flow);
+    pht_flow_retire(flow);
     return PHT_SEND_FATAL;
 }
 
@@ -710,7 +710,7 @@ static enum phantun_send_result phantun_flush_queued_udp(struct pht_flow *flow) 
         phantun_account_udp_translation_failure();
         pht_pr_warn_rl("failed to parse queued UDP datagram: %d\n", ret);
         kfree_skb(queued_skb);
-        pht_flow_remove(flow);
+        pht_flow_retire(flow);
         return PHT_SEND_FATAL;
     }
 
@@ -1084,7 +1084,7 @@ static struct sk_buff *phantun_local_out_open_initiator(const struct phantun_loc
         /* Transient local drops leave the SYN to the handshake retransmit timer. */
         if (!phantun_io_error_is_transient(ret)) {
             phantun_account_udp_translation_failure();
-            pht_flow_detach(new_flow);
+            pht_flow_discard(new_flow);
         }
     }
     pht_flow_put(new_flow);
@@ -1383,7 +1383,7 @@ static void phantun_pre_routing_finish_rx(const struct phantun_pre_routing_ctx *
         phantun_account_tcp_protocol_rejected();
         phantun_send_rstack(ctx->net, &ctx->ep, &ctx->view, &ctx->tx_meta);
     }
-    pht_flow_remove(flow);
+    pht_flow_retire(flow);
 }
 
 /* The winning responder completion has already classified its opening shaping
@@ -1459,7 +1459,7 @@ static void phantun_pre_routing_accept_syn(const struct phantun_pre_routing_ctx 
         pht_pr_warn_rl("failed to emit SYN|ACK: %d\n", ret);
         /* Transient local drops leave SYN|ACK to the handshake retransmit timer. */
         if (!phantun_io_error_is_transient(ret))
-            pht_flow_detach(new_flow);
+            pht_flow_discard(new_flow);
     } else if (prev) {
         pht_stats_inc(PHT_STAT_REPLACEMENTS_ACCEPTED);
     }
@@ -1491,7 +1491,7 @@ static void phantun_pre_routing_unknown_tuple(const struct phantun_pre_routing_c
     phantun_pre_routing_accept_syn(ctx, dead_flow, NULL);
 }
 
-/* Simultaneous open lost on ISN tie-break: retire this SYN_SENT generation
+/* Simultaneous open lost on ISN tie-break: give up this SYN_SENT generation
  * and answer the peer's SYN as responder. The queued first datagram moves to
  * the new generation together with its exact metadata.
  */
@@ -1516,7 +1516,7 @@ static void phantun_pre_routing_yield_initiator(const struct phantun_pre_routing
     if (ret) {
         pht_pr_warn_rl("failed to emit SYN|ACK after collision handoff: %d\n", ret);
         if (!phantun_io_error_is_transient(ret))
-            pht_flow_detach(new_flow);
+            pht_flow_discard(new_flow);
     }
     pht_flow_put(new_flow);
 }
@@ -1588,7 +1588,7 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
         if (ret) {
             pht_pr_warn_rl("failed to emit handshake request: %d\n", ret);
             if (!phantun_io_error_is_transient(ret)) {
-                pht_flow_remove(flow);
+                pht_flow_retire(flow);
                 return;
             }
         }
@@ -1601,7 +1601,7 @@ phantun_pre_routing_complete_initiator(const struct phantun_pre_routing_ctx *ctx
     ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, &ctx->tx_meta);
     if (ret && !phantun_io_error_is_transient(ret)) {
         pht_pr_warn_rl("failed to finalize initiator open: %d\n", ret);
-        pht_flow_remove(flow);
+        pht_flow_retire(flow);
     }
 }
 
@@ -1628,7 +1628,7 @@ static void phantun_pre_routing_syn_sent(const struct phantun_pre_routing_ctx *c
 
     phantun_account_tcp_protocol_rejected();
     phantun_pre_routing_send_rstack(ctx, "unexpected SYN_SENT packet");
-    pht_flow_remove(flow);
+    pht_flow_retire(flow);
 }
 
 /* Commit ACK/data classification and progress in one critical section. The
@@ -1724,7 +1724,7 @@ phantun_pre_routing_complete_responder(const struct phantun_pre_routing_ctx *ctx
         if (ret) {
             pht_pr_warn_rl("failed to emit handshake response: %d\n", ret);
             if (!phantun_io_error_is_transient(ret)) {
-                pht_flow_remove(flow);
+                pht_flow_retire(flow);
                 return;
             }
         }
@@ -1779,7 +1779,7 @@ static void phantun_pre_routing_syn_rcvd(const struct phantun_pre_routing_ctx *c
         phantun_account_tcp_protocol_rejected();
         phantun_pre_routing_send_rstack(ctx, "bad final ACK");
     }
-    pht_flow_remove(flow);
+    pht_flow_retire(flow);
 }
 
 /* SYN on an ESTABLISHED tuple: retransmitted opening segments of this
@@ -1809,7 +1809,7 @@ static void phantun_pre_routing_established_syn(const struct phantun_pre_routing
         else
             phantun_account_tcp_protocol_rejected();
         phantun_pre_routing_send_rstack(ctx, "invalid established SYN");
-        pht_flow_remove(flow);
+        pht_flow_retire(flow);
         return;
     }
 
@@ -1835,7 +1835,7 @@ static void phantun_pre_routing_established_syn(const struct phantun_pre_routing
     spin_unlock_bh(&flow->lock);
     pht_pr_info_rl("received bare SYN on ESTABLISHED tuple, replacing generation\n");
     kfree_skb(pht_flow_take_queued_skb(flow, NULL));
-    pht_flow_detach(flow);
+    pht_flow_discard(flow);
     phantun_pre_routing_accept_syn(ctx, NULL, &prev);
 }
 
@@ -1879,7 +1879,7 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
     if (ctx->view.tcp->rst) {
         if (snap.state == PHT_FLOW_STATE_ESTABLISHED ||
             !phantun_flow_should_drop_quarantined_packet(flow, &ctx->view))
-            pht_flow_remove(flow);
+            pht_flow_retire(flow);
         return;
     }
 
@@ -1899,7 +1899,7 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
         } else {
             phantun_account_tcp_protocol_rejected();
             phantun_pre_routing_send_rstack(ctx, "unsupported established flags");
-            pht_flow_remove(flow);
+            pht_flow_retire(flow);
         }
         break;
     default:

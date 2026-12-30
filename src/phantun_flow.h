@@ -296,8 +296,13 @@ int pht_flow_replace_dead(struct pht_flow_table *table, struct pht_flow *dead_fl
  */
 int pht_flow_yield_initiator(struct pht_flow_table *table, struct pht_flow *old_flow,
                              struct pht_flow *new_flow);
-void pht_flow_remove(struct pht_flow *flow);
-void pht_flow_detach(struct pht_flow *flow);
+/* Both end a generation. pht_flow_retire() remembers its last local sequence,
+ * so that a local reopen of the tuple picks an ISN away from it.
+ * pht_flow_discard() remembers nothing; it is for an opening packet that could
+ * not be sent and for a generation displaced by the peer's new SYN.
+ */
+void pht_flow_retire(struct pht_flow *flow);
+void pht_flow_discard(struct pht_flow *flow);
 
 void pht_flow_get(struct pht_flow *flow);
 void pht_flow_put(struct pht_flow *flow);
