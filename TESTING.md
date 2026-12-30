@@ -111,7 +111,7 @@ Test modules are grouped by the behavior under test, not by address family; IPv6
 
 | Module | Covers |
 |---|---|
-| `tests/test_module_lifecycle.py` | Kernel-version sanity, DKMS-installed module load, unload, and reload |
+| `tests/test_module_lifecycle.py` | Kernel-version sanity, DKMS-installed module load, unload, and reload; deprecated kernel interfaces that the kernel reports for the module (a known issue is shown as `XFAIL`) |
 | `tests/test_configure_probes.py` | `configure` kbuild feature probes give the same `config.h` with `KCFLAGS=-Werror` (stand-in for `CONFIG_WERROR=y` kernels such as OpenWrt's); warnings a probe-free module already raises under the test compiler are demoted |
 | `tests/test_module_params.py` | Load-time parameter parsing and rejection (shaping payload encodings and sizes, `reopen_guard_bytes`, timers, selectors, `managed_netns`) and derived settings such as auto `replacement_protect_ms` |
 | `tests/test_module_stats.py` | `/sys/module/phantun/stats/*` counters and `skb:kfree_skb` drop attribution |
@@ -123,7 +123,7 @@ Test modules are grouped by the behavior under test, not by address family; IPv6
 | `tests/test_netfilter.py` | Coexistence with conntrack/firewall policies, reinjection-cookie trust, forwarded fake TCP |
 | `tests/test_metadata_routing.py` | Mark, DSCP, traffic class, UID, and oif propagation to fake TCP and route-cache keying |
 | `tests/test_topology.py` | Secondary, deprecated, and link-local addresses; route changes, device down, and address removal |
-| `tests/test_handshake_half_open.py` | SYN and SYN\|ACK loss retries, retry exhaustion under continued stale ACK/data, half-open limits, queued UDP survival and exactly-once delivery through recovery |
+| `tests/test_handshake_half_open.py` | SYN and SYN\|ACK loss retries, number and spacing of retransmissions, retry exhaustion under continued stale ACK/data, half-open limits, queued UDP survival and exactly-once delivery through recovery |
 | `tests/test_handshake_shaping.py` | First and delayed one-shot hint hiding, mandatory control ACKs, reply progress with lost hints and no extra client data, handshake-only queue release, consumed-slot sequence reuse with missing history, ordinary application duplicates, and best-effort half-space retirement of an unconsumed slot |
 | `tests/test_emit_failures.py` | Local fake-TCP send failures in each handshake and established state (terminal sender `OUTPUT` drops), and transient shaping-output queue pressure without blocking application replies |
 | `tests/test_packet_logging.py` | Bounded warning and replacement-info output under real packet floods, continued event accounting, and UDP delivery/recovery |
@@ -181,16 +181,19 @@ def test_example(raw_link, vm):
    - If you change tracked files after the VM has already booted, the guest will not see those edits.
    - Restart the pytest session / VM after source changes that must be visible inside the guest.
 
-3. **Use the namespace helpers instead of hand-rolled shell**
-   - `ensure_netns_topology(vm)` and `cleanup_netns_topology(vm)` create and tear down the standard `pht-a` / `pht-b` veth setup.
+3. **Prefer endpoints over processes**
+   - `raw_link` tests one module endpoint against a scripted peer, `module_link` connects two module endpoints. Both return sockets that the test drives directly. Use them unless the test needs something they do not offer, such as another address or a real application.
+   - `ensure_netns_topology(vm)` creates the standard `pht-a` / `pht-b` veth setup. The harness removes it after the test.
    - `run_netns_scenario(...)` is for synchronous guest actions.
    - `spawn_netns_scenario(...)` is for long-running concurrent actors like servers, delayed senders, or capture helpers. It returns once the scenario's socket can receive, so traffic can follow immediately. A new scenario announces that with `_ready()`; `_socket()` and `_tcp_listener()` already call it.
 
 4. **Prefer checked-in guest scenarios over inline Python**
    - Add reusable guest behavior to `tests/guest/scenarios.py` instead of embedding heredoc Python in tests.
-   - This keeps scenarios visible to the guest through the tracked-file tarball and avoids duplicated test logic.
+   - The guest runs them from the host's filesystem, which it shares.
 
 5. **Use the right nft probe for the question you are asking**
+   - All probes come from `make_nft_probe(...)`. Call it directly for a match that the functions below do not cover.
+   - `probe.packets(vm, comment)` reads a counter, `probe.wait_for(vm, comment, minimum)` waits for one.
    - `make_netns_output_probe(...)`: verify raw UDP vs translated TCP on namespace `output`.
    - `make_netns_output_flag_probe(...)`: verify specific TCP flag patterns (`SYN`, `SYN|ACK`, `RST|ACK`, keepalive ACKs, etc.).
    - `make_netns_tcp_payload_probe(...)`: verify specific TCP payloads such as shaping/control payloads or queued responder data.
@@ -200,9 +203,12 @@ def test_example(raw_link, vm):
 6. **For packet-loss tests, drop on veth ingress, not sender output**
    - Use the `netdev` ingress probes on `VETH_A` / `VETH_B` to simulate on-path loss.
    - Do not drop on sender `OUTPUT` when you mean network loss; that turns the test into a local send failure instead (covered by `tests/test_emit_failures.py`).
+   - Check that the drop rule matched. Otherwise the test also passes when nothing was lost.
+   - With a scripted peer, a lost packet is one that the peer captured and did not answer.
 
 7. **Read stats and logs through helpers**
-   - Use `read_module_stats(vm)` / `read_module_stat(vm, name)` for `/sys/module/phantun/stats/*`.
+   - Use `assert_module_stats(vm, name=value, ...)` for exact counters. Loading the module resets them, so no baseline is needed. Check the counter of the feature under test: a test whose counter stays at zero never reached that feature.
+   - Use `wait_for_stat(vm, name, comparison, value)` for a counter that changes later, and `read_module_stats(vm)` for anything else.
    - Use the `dmesg` fixture when the observable result is a kernel log line instead of a packet or stat counter.
 
 8. **Handle expected failures explicitly**
@@ -221,6 +227,8 @@ def test_example(raw_link, vm):
    - Expand to the broader regression suite once the focused case passes.
 
 11. **Control timing instead of hoping for it**
+   - Do not sleep to give the guest time to act. Wait for the counter, packet or datagram that proves it did, and use `peer.expect_silence()` to show that nothing happened.
+   - When elapsed time is what the test is about, compare the timestamps of captured segments (`segment.time`). They come from the guest kernel, so a slow host or SSH connection does not affect them. Assert only the bound that a slow machine cannot break.
    - If a test requires specific events to cross in flight (e.g., simultaneous connection opens), do not rely on Python's sequential execution or small `time.sleep()` calls. The CPU scheduler will ruin your assumptions under load, causing flakiness.
    - Use `tc netem` to exercise a delayed wire path, not as a substitute for a state barrier:
      ```python

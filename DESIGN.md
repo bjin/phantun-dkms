@@ -398,6 +398,8 @@ of state and role: a simultaneous-open loser remains local-origin even as a
 responder. The admission lock serializes total/remote charging, token transfer,
 and exactly-once release on establishment or any terminal exit. Neither a
 handoff nor a failed duplicate publication releases and reacquires a live token.
+A `SYN` over the limit is dropped without a reply and counted in
+`half_open_rejected`.
 An already detached generation cannot accept a newly queued skb through a
 cached pre-handoff state snapshot.
 
@@ -636,6 +638,11 @@ The translator must tolerate loss of handshake-path packets within retry budget:
 - lost responder `SYN|ACK` → stay `SYN_RCVD`, retransmit `SYN|ACK` on timer and duplicate `SYN`
 - lost `handshake_request` or `handshake_response` → establishment still stands; later higher-sequence payloads may proceed
 - retry exhaustion before three-way handshake completes → tear down half-open flow and signal with `RST`
+
+The budget is `handshake_retries` retransmissions after the first `SYN` or
+`SYN|ACK`. All copies are identical and at least `handshake_timeout_ms` apart. One
+more interval after the last copy, the flow is torn down, so an unanswered
+half-open lasts about `(handshake_retries + 1) * handshake_timeout_ms`.
 
 ### 7.4 Local I/O pressure
 
