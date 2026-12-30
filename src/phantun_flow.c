@@ -215,8 +215,7 @@ int pht_flow_send_control(struct pht_flow *flow, enum pht_control_kind kind,
     return 0;
 }
 
-static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst);
-static void pht_flow_queue_finalize(struct pht_flow *flow, bool send_rst);
+static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow);
 
 static void pht_flow_finalize_worker(struct work_struct *work);
 static void pht_flow_gc_worker(struct work_struct *work);
@@ -247,7 +246,7 @@ static void pht_flow_retransmit_timer(struct timer_list *timer) {
         pht_stats_inc(PHT_STAT_HANDSHAKE_RETRIES_EXHAUSTED);
 
         pht_flow_untrack_half_open(flow);
-        pht_flow_unhash_and_queue_finalize(flow, true);
+        pht_flow_unhash_and_queue_finalize(flow);
         pht_flow_put(flow);
         return;
     }
@@ -395,12 +394,20 @@ static void pht_flow_retired_publish_locked(struct pht_flow_bucket *bucket,
     hlist_add_head(&record->hnode, &bucket->retired_head);
 }
 
+/* Caller holds the bucket lock and inherits the table-owned reference. */
+static void pht_flow_unhash_locked(struct pht_flow *flow) {
+    hlist_del_init(&flow->hnode);
+    pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
+}
+
 /* Detach callers have already made the flow unreachable from the hash table.
  * Queue the former table reference here; callers keep and release any lookup
- * reference separately. Coalescing is safe because all finalization requests
- * require the same timer shutdown/free path, and send_rst is latched.
+ * reference separately. A caller that owes the peer a RST sets
+ * finalize_send_rst first, because the worker may run at once. Coalescing is
+ * safe because all finalization requests require the same timer shutdown/free
+ * path.
  */
-static void pht_flow_queue_finalize(struct pht_flow *flow, bool send_rst) {
+static void pht_flow_queue_finalize(struct pht_flow *flow) {
     struct pht_flow_table *table;
     bool queue = false;
 
@@ -408,10 +415,6 @@ static void pht_flow_queue_finalize(struct pht_flow *flow, bool send_rst) {
         return;
 
     table = flow->table;
-    spin_lock_bh(&flow->lock);
-    flow->finalize_send_rst |= send_rst;
-    spin_unlock_bh(&flow->lock);
-
     spin_lock_bh(&table->finalize_lock);
     if (list_empty(&flow->finalize_node)) {
         list_add_tail(&flow->finalize_node, &table->finalize_list);
@@ -522,8 +525,7 @@ static void pht_flow_detach_all(struct pht_flow_table *table, struct list_head *
 
         spin_lock_bh(&bucket->lock);
         hlist_for_each_entry_safe(flow, tmp, &bucket->head, hnode) {
-            hlist_del_init(&flow->hnode);
-            pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
+            pht_flow_unhash_locked(flow);
             spin_lock(&flow->lock);
             flow->state = PHT_FLOW_STATE_DEAD;
             spin_unlock(&flow->lock);
@@ -613,8 +615,7 @@ static void pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list
             }
 
             pht_flow_untrack_half_open(flow);
-            hlist_del_init(&flow->hnode);
-            pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
+            pht_flow_unhash_locked(flow);
             list_add_tail(&flow->gc_node, expired);
         }
         spin_unlock_bh(&bucket->lock);
@@ -992,7 +993,7 @@ struct pht_flow *pht_flow_create(struct pht_flow_table *table, const struct pht_
     return flow;
 }
 
-static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst) {
+static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow) {
     struct pht_flow_bucket *bucket;
     u32 idx;
 
@@ -1003,9 +1004,8 @@ static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_
     bucket = &flow->table->buckets[idx];
     spin_lock_bh(&bucket->lock);
     if (!hlist_unhashed(&flow->hnode)) {
-        hlist_del_init(&flow->hnode);
-        pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
-        pht_flow_queue_finalize(flow, send_rst);
+        pht_flow_unhash_locked(flow);
+        pht_flow_queue_finalize(flow);
     }
     spin_unlock_bh(&bucket->lock);
 }
@@ -1137,9 +1137,8 @@ int pht_flow_replace_dead(struct pht_flow_table *table, struct pht_flow *dead_fl
         return ret;
     }
 
-    hlist_del_init(&dead_flow->hnode);
-    pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
-    pht_flow_queue_finalize(dead_flow, false);
+    pht_flow_unhash_locked(dead_flow);
+    pht_flow_queue_finalize(dead_flow);
     pht_flow_publish_locked(bucket, new_flow);
     spin_unlock_bh(&bucket->lock);
 
@@ -1190,8 +1189,7 @@ int pht_flow_yield_initiator(struct pht_flow_table *table, struct pht_flow *old_
     old_flow->queued_skb = NULL;
     pht_tx_meta_init(&old_flow->queued_tx_meta);
     old_flow->state = PHT_FLOW_STATE_DEAD;
-    hlist_del_init(&old_flow->hnode);
-    pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
+    pht_flow_unhash_locked(old_flow);
     spin_unlock(&old_flow->lock);
 
     /* Start a full responder phase, not the initiator's remaining lifetime.
@@ -1212,7 +1210,7 @@ int pht_flow_yield_initiator(struct pht_flow_table *table, struct pht_flow *old_
     pht_flow_publish_locked(bucket, new_flow);
     pht_stats_inc(PHT_STAT_FLOWS_CREATED);
     spin_unlock(&new_flow->lock);
-    pht_flow_queue_finalize(old_flow, false);
+    pht_flow_queue_finalize(old_flow);
     spin_unlock_bh(&bucket->lock);
     return 0;
 
@@ -1236,7 +1234,7 @@ void pht_flow_detach(struct pht_flow *flow) {
     spin_unlock_bh(&flow->lock);
     pht_flow_untrack_half_open(flow);
 
-    pht_flow_unhash_and_queue_finalize(flow, false);
+    pht_flow_unhash_and_queue_finalize(flow);
 }
 
 /* Terminal teardown normally moves only reopen-guard sequence metadata into the
@@ -1290,9 +1288,8 @@ void pht_flow_remove(struct pht_flow *flow) {
 
     pht_flow_retired_purge_expired_locked(bucket, jiffies);
     pht_flow_retired_publish_locked(bucket, retired, &ep, prev_seq, expires_jiffies);
-    hlist_del_init(&flow->hnode);
-    pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
-    pht_flow_queue_finalize(flow, false);
+    pht_flow_unhash_locked(flow);
+    pht_flow_queue_finalize(flow);
     spin_unlock_bh(&bucket->lock);
 }
 
@@ -1548,9 +1545,8 @@ pht_flow_invalidate_matching(struct pht_flow_table *table,
                 continue;
 
             pht_flow_untrack_half_open(flow);
-            hlist_del_init(&flow->hnode);
-            pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
-            pht_flow_queue_finalize(flow, false);
+            pht_flow_unhash_locked(flow);
+            pht_flow_queue_finalize(flow);
             count++;
         }
         spin_unlock_bh(&bucket->lock);
