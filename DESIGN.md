@@ -639,10 +639,13 @@ The translator must tolerate loss of handshake-path packets within retry budget:
 - lost `handshake_request` or `handshake_response` → establishment still stands; later higher-sequence payloads may proceed
 - retry exhaustion before three-way handshake completes → tear down half-open flow and signal with `RST`
 
-The budget is `handshake_retries` retransmissions after the first `SYN` or
-`SYN|ACK`. All copies are identical and at least `handshake_timeout_ms` apart. One
-more interval after the last copy, the flow is torn down, so an unanswered
-half-open lasts about `(handshake_retries + 1) * handshake_timeout_ms`.
+If the peer stays silent, the timer retransmits the first `SYN` or `SYN|ACK`
+`handshake_retries` times, nominally `handshake_timeout_ms` apart, with the same
+flags, `seq` and `ack`. Transmit metadata can differ, see 8.6. One interval after
+the last retry the flow is torn down, so an unanswered half-open lasts about
+`(handshake_retries + 1) * handshake_timeout_ms` unless something else ends it
+earlier. A `SYN|ACK` that answers a duplicate `SYN` is sent at once and does not
+wait for the timer.
 
 ### 7.4 Local I/O pressure
 
