@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import pytest
 import subprocess
@@ -6,6 +7,7 @@ import os
 import signal
 import shlex
 import shutil
+import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -51,10 +53,24 @@ def pytest_generate_tests(metafunc):
             metafunc.parametrize("vm", kernels, indirect=True, scope="session")
 
 
+# Without these, most of the suite has nothing to run or to observe with.
+REQUIRED_GUEST_TOOLS = ("ip", "modprobe", "nft", "python3", "tc")
+
+
+def pick_ssh_port():
+    # virtme-ng uses the number as the VM's vsock CID, or as a localhost TCP port
+    # where vsock is unavailable. Its fixed default lets only one VM run per host.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return str(sock.getsockname()[1])
+
+
 class VM:
     def __init__(self, kernel_set_str, session_log_dir):
         self.kernel_set_str = kernel_set_str
-        self.session_log_dir = Path(session_log_dir)
+        # Each VM of a multi-kernel run keeps its own logs.
+        self.log_dir = Path(session_log_dir) / kernel_set_str
+        self.log_dir.mkdir()
         self.proc = None
         self.dmesg_proc = None
         self.base_ssh_cmd = []
@@ -79,9 +95,11 @@ class VM:
 
     def start(self):
         guest_bootstrap = Path(__file__).resolve().parent / "guest" / "bootstrap.py"
+        ssh_port = pick_ssh_port()
         cmd = [
             "vng",
             "--ssh",
+            ssh_port,
             "--user",
             "root",
             # On vng's default microvm machine, a virtio-mmio interrupt can stay
@@ -134,7 +152,7 @@ class VM:
             host_mod_dir = str(self.ubuntu_kernel_dir / "lib" / "modules" / self.kernel_ver)
             cmd.append(f"--overlay-rwdir=/lib/modules/{self.kernel_ver}={host_mod_dir}")
 
-        vng_log_path = self.session_log_dir / "vng.log"
+        vng_log_path = self.log_dir / "vng.log"
         self.vng_log = open(vng_log_path, "w")
         # Keep virtme-ng and OpenSSH socket paths short even when TMPDIR points
         # at a long nested CI work directory.
@@ -155,7 +173,7 @@ class VM:
 
         # Get SSH cmd
         res = subprocess.run(
-            ["vng", "--ssh-client", "--dry-run"],
+            ["vng", "--ssh-client", ssh_port, "--dry-run"],
             capture_output=True,
             text=True,
             env=runtime_env,
@@ -173,7 +191,7 @@ class VM:
         except ValueError:
             self.base_ssh_cmd.extend(["-l", "root"])
 
-        control_socket_hash = hashlib.sha256(f"{self.session_log_dir}:{self.kernel_ver}:{id(self)}".encode())
+        control_socket_hash = hashlib.sha256(f"{self.log_dir}:{self.kernel_ver}:{id(self)}".encode())
         control_socket_name = f"pht-ssh-{control_socket_hash.hexdigest()[:16]}"
         # Use the same socket-safe temp base for OpenSSH control sockets.
         control_socket_dir = runtime_tmpdir
@@ -209,6 +227,10 @@ class VM:
         if nixos.ON_NIXOS:
             nixos.prepare_guest(self)
 
+        missing = [tool for tool in REQUIRED_GUEST_TOOLS if self.run(f"command -v {tool}", check=False).returncode]
+        if missing:
+            pytest.exit(f"Commands missing in the test VM: {', '.join(missing)}", returncode=1)
+
         if self.ubuntu_kernel_dir:
             self.run(["depmod", "-a", self.kernel_ver])
 
@@ -227,7 +249,7 @@ class VM:
                 )
 
         # Start dmesg collector
-        self.dmesg_file_path = self.session_log_dir / "dmesg.log"
+        self.dmesg_file_path = self.log_dir / "dmesg.log"
         self.dmesg_file = open(self.dmesg_file_path, "w")
         self.dmesg_proc = subprocess.Popen(
             self.base_ssh_cmd + [f"{self.guest_env}dmesg -w"],
@@ -262,9 +284,9 @@ class VM:
 def session_log_dir():
     tmp_base = os.environ.get("TMPDIR", "/tmp")
     base_dir = Path(tmp_base) / "phantun-test-logs"
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_dir = base_dir / ts
-    log_dir.mkdir(parents=True, exist_ok=True)
+    # The PID separates sessions that start within the same second.
+    log_dir = base_dir / f"{datetime.now():%Y%m%d_%H%M%S}_{os.getpid()}"
+    log_dir.mkdir(parents=True)
     return log_dir
 
 
@@ -324,8 +346,11 @@ def project_info():
                 version = line.split("=")[1].strip('"').strip("'")
                 break
 
-    # Prepare tarball BEFORE VM starts because of COW filesystem.
-    subprocess.run(["make", "dkms"], cwd=proj_root, check=True)
+    # Prepare tarball BEFORE VM starts because of COW filesystem. Concurrent
+    # sessions share the output file, so let only one of them write it.
+    with open(proj_root / "Makefile") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        subprocess.run(["make", "dkms"], cwd=proj_root, check=True)
     tar_path = proj_root / f"phantun-dkms_{version}.tar.gz"
 
     return {"root": proj_root, "version": version, "tar_path": tar_path}
@@ -391,7 +416,9 @@ class PhantunModule:
         self.vm.run(["modprobe", "-v", self.mod_name])
 
     def unload(self):
-        self.vm.run(["modprobe", "-r", self.mod_name], check=False)
+        # If unloading fails, the next modprobe is a no-op that succeeds, and the
+        # following test would run with this test's parameters.
+        self.vm.run(f"test ! -d /sys/module/{self.mod_name} || modprobe -r {self.mod_name}")
 
 
 @pytest.fixture(scope="session")

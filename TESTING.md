@@ -4,13 +4,14 @@ The integration tests use `pytest` and `virtme-ng` (vng). `virtme-ng` boots a QE
 
 ## Prerequisites
 
-- `virtme-ng` installed on the host.
-- `dpkg-deb` (for `prepare.py` to extract kernels).
-- `git` (used by the test framework to copy only tracked files into the VM).
+- `virtme-ng` and `dkms` installed on the host.
+- `nft`, `ip`, `tc` and `ping`. The guest uses the host's root filesystem, so these come from the host. The run aborts without the first three.
+- `wg` (optional). Without it, the WireGuard tests are skipped.
+- `dpkg-deb` (for `prepare-kernels.py` to extract kernels).
 
 > **Important:** `virtme-ng` uses a **COW (Copy-on-Write)** filesystem. This means the guest VM sees a "snapshot" of the host filesystem at the moment it is created. Any subsequent modifications to host files (e.g. editing source code) will **not** be visible to the guest until the VM is restarted. 
 >
-> The test framework handles this by preparing a source tarball (`.dkms_copy.tar`) **before** spawning the VM, ensuring the latest git-tracked changes are captured.
+> The test framework handles this by building the DKMS source tarball (`make dkms`) **before** spawning the VM, so the guest builds the current worktree.
 
 ### Arch Linux guest SSH startup
 
@@ -78,12 +79,15 @@ pytest --kernel v6.19.1
 pytest --kernel host --kernel v6.19.1
 ```
 
+### Several sessions at once
+Every session boots its own VM on its own SSH port and writes its own logs, so independent `pytest` commands can run side by side, e.g. one per kernel or per group of test files. Each VM needs up to 4G of RAM.
+
 ### Debugging
 To see real-time output (including module load logs and VM setup):
 ```bash
 pytest -s
 ```
-Logs are automatically saved to `$TMPDIR/phantun-test-logs/YYYYMMDD_HHMMSS/` (`/tmp` by default; `nix develop` sets its own `TMPDIR`).
+Logs are automatically saved to `$TMPDIR/phantun-test-logs/YYYYMMDD_HHMMSS_<pid>/<kernel>/` (`/tmp` by default; `nix develop` sets its own `TMPDIR`).
 
 ## Framework Structure
 

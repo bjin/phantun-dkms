@@ -154,7 +154,7 @@ def guest_command(cmd):
 
 
 def spawn_guest_command(vm, cmd, **kwargs):
-    ssh_cmd = vm.base_ssh_cmd + [f"bash -c {shlex.quote(guest_command(cmd))}"]
+    ssh_cmd = vm.base_ssh_cmd + [f"{vm.guest_env}bash -c {shlex.quote(guest_command(cmd))}"]
     proc = subprocess.Popen(
         ssh_cmd,
         stdout=subprocess.PIPE,
