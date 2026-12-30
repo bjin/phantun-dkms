@@ -1,7 +1,6 @@
 import json
 import shlex
 import subprocess
-import textwrap
 import time
 import uuid
 from pathlib import Path
@@ -88,32 +87,22 @@ class NetnsNftProbe:
         self.chain_name = chain_name
 
     def packets(self, vm, comment):
-        res = run_in_netns(
-            vm,
-            self.namespace,
-            [
-                "nft",
-                "-j",
-                "list",
-                "chain",
-                self.family,
-                self.table_name,
-                self.chain_name,
-            ],
+        return vm.agent.call("counters", ns=self.namespace, family=self.family, table=self.table_name)[comment]
+
+    def wait_for(self, vm, comment, minimum=1, timeout=10):
+        """Wait until a rule has counted at least minimum packets, and return the count."""
+        packets, reached = vm.agent.call(
+            "wait_counter",
+            ns=self.namespace,
+            family=self.family,
+            table=self.table_name,
+            comment=comment,
+            minimum=minimum,
+            timeout=timeout,
         )
-        data = json.loads(res.stdout)
-
-        for item in data.get("nftables", []):
-            rule = item.get("rule")
-            if not rule or rule.get("comment") != comment:
-                continue
-
-            for expr in rule.get("expr", []):
-                counter = expr.get("counter")
-                if counter is not None:
-                    return counter.get("packets", 0)
-
-        raise KeyError(f"Missing nft rule comment in {self.namespace}: {comment}")
+        if not reached:
+            pytest.fail(f"nft rule {comment!r} counted {packets} packets in {timeout}s, expected {minimum}")
+        return packets
 
     def cleanup(self, vm):
         run_in_netns(
@@ -127,12 +116,6 @@ class NetnsNftProbe:
 def assert_completed(result, label):
     if result.returncode != 0:
         pytest.fail(f"{label} failed: {result.stderr!r}")
-
-
-def run_guest_python(vm, script, check=True):
-    body = textwrap.dedent(script).strip()
-    command = f"python3 - <<'PY'\n{body}\nPY"
-    return vm.run(command, check=check)
 
 
 def run_in_netns(vm, namespace, cmd, check=True, **kwargs):
@@ -162,6 +145,7 @@ def spawn_guest_command(vm, cmd, **kwargs):
         text=True,
         **kwargs,
     )
+    vm.spawned.append(proc)
     return GuestProcess(proc)
 
 
@@ -210,7 +194,8 @@ def wait_for_guest_condition(vm, cmd, timeout, description, interval=0.1):
 
 
 def wait_for_guest_ready_file(vm, path, timeout=5):
-    wait_for_guest_condition(vm, ["test", "-e", path], timeout, f"guest readiness file {path!r}")
+    if not vm.agent.call("wait_path", path=path, timeout=timeout):
+        pytest.fail(f"guest file {path!r} did not appear within {timeout}s")
 
 
 def write_guest_text(vm, path, content):
@@ -301,59 +286,29 @@ def kernel_has_base64_support(vm):
     )
 
 
-def read_module_stat(vm, name):
-    res = run_guest_python(
-        vm,
-        f"""
-from pathlib import Path
-print(Path('/sys/module/phantun/stats/{name}').read_text().strip())
-""",
-    )
-    return int(res.stdout.strip())
-
-
 def read_module_stats(vm):
-    # Packet-loss and recovery tests poll stats in tight loops. Read all stat files
-    # in one guest process/SSH round-trip so slow nested-QEMU runners do not miss
-    # short-lived state transitions between per-stat polls.
-    res = run_guest_python(
-        vm,
-        """
-import json
-from pathlib import Path
+    return vm.agent.call("stats")
 
-stats_root = Path('/sys/module/phantun/stats')
-stats = {
-    name: int((stats_root / name).read_text().strip())
-    for name in %r
-}
-print(json.dumps(stats))
-""" % (MODULE_STAT_NAMES,),
-    )
-    return parse_guest_json(res.stdout, "module stats stdout")
+
+def read_module_stat(vm, name):
+    return read_module_stats(vm)[name]
+
+
+def wait_for_stat(vm, name, comparison, value, timeout=10, reason=None):
+    """Wait on the guest clock until the counter compares true, and return all counters."""
+    stats, reached = vm.agent.call("wait_stat", name=name, comparison=comparison, value=value, timeout=timeout)
+    if not reached:
+        prefix = f"{reason}: " if reason else ""
+        pytest.fail(f"{prefix}{name} {comparison} {value} not reached within {timeout}s: {stats!r}")
+    return stats
 
 
 def wait_for_flows_current(vm, expected, timeout=10, reason=None):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        stats = read_module_stats(vm)
-        if stats["flows_current"] == expected:
-            return stats
-        time.sleep(0.1)
-
-    prefix = f"{reason}: " if reason else ""
-    pytest.fail(f"{prefix}flows_current did not reach {expected}: current={stats!r}")
+    return wait_for_stat(vm, "flows_current", "==", expected, timeout, reason)
 
 
-def wait_for_stat_greater(vm, name, baseline, timeout=5):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        stats = read_module_stats(vm)
-        if stats[name] > baseline:
-            return stats
-        time.sleep(0.1)
-
-    pytest.fail(f"{name} did not exceed {baseline}: current={stats!r}")
+def wait_for_stat_greater(vm, name, baseline, timeout=10):
+    return wait_for_stat(vm, name, ">=", baseline + 1, timeout)
 
 
 def load_managed_module(phantun_module, **kwargs):

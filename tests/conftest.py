@@ -1,6 +1,7 @@
 import fcntl
 import hashlib
 import pytest
+import re
 import subprocess
 import time
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 from datetime import datetime
 
 import nixos
+from guest_agent import GuestAgent, KernelLog
 from helpers import require_runtime_ipv6_support
 
 
@@ -77,6 +79,26 @@ class VM:
         self.temp_dir = None
         self.kernel_ver = None
         self.guest_env = nixos.guest_env()
+        self._agent = None
+        # Host-side clients of commands that spawn_guest_command() started.
+        self.spawned = []
+
+    @property
+    def agent(self):
+        if self._agent is None:
+            self._agent = GuestAgent(self)
+        return self._agent
+
+    def reset_guest(self, log):
+        """Remove what a test left behind: processes, sockets, namespaces, and the module."""
+        for process in self.spawned:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        self.spawned.clear()
+        self.agent.call("reset", keep=log.id)
+        self.run("ip netns list | cut -d' ' -f1 | xargs -r -n1 ip netns del")
+        self.run("test ! -d /sys/module/phantun || modprobe -r phantun")
 
     def run(self, cmd, check=True, timeout=300, **kwargs):
         if isinstance(cmd, list):
@@ -259,6 +281,8 @@ class VM:
         time.sleep(1)
 
     def stop(self):
+        if self._agent:
+            self._agent.close()
         if self.dmesg_proc:
             self.dmesg_proc.terminate()
             self.dmesg_proc.wait()
@@ -290,47 +314,61 @@ def session_log_dir():
     return log_dir
 
 
-class DmesgMonitor:
-    def __init__(self, dmesg_file_path):
-        self.dmesg_file_path = dmesg_file_path
-        # Record starting offset
-        if self.dmesg_file_path.exists():
-            with open(self.dmesg_file_path, "r") as f:
-                f.seek(0, 2)
-                self.offset = f.tell()
-        else:
-            self.offset = 0
-        self.pending_lines = []
-
-    def get_new_lines(self):
-        if not self.dmesg_file_path.exists():
-            return []
-        with open(self.dmesg_file_path, "r") as f:
-            f.seek(self.offset)
-            lines = f.read().splitlines()
-            self.offset = f.tell()  # advance offset so we only read new lines each time
-            return lines
-
-    def clear(self):
-        self.pending_lines = []
-
-    def wait_for(self, substr, timeout=5):
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            self.pending_lines.extend(self.get_new_lines())
-
-            for i, line in enumerate(self.pending_lines):
-                if substr in line:
-                    del self.pending_lines[0:i]
-                    return True
-
-            time.sleep(0.5)
-        return False
+# Messages with which the kernel reports a bug, plus anything that names a module
+# symbol but was not logged by the module. Lockup and stall watchdogs are left out:
+# they also fire when a busy CI host starves the VM, and a real lockup makes the
+# test time out.
+KERNEL_PROBLEM = re.compile(
+    r"\bBUG\b(?!: (soft|workqueue) lockup)|WARNING:|Oops|UBSAN|general protection|Kernel panic"
+    r"|page allocation failure|unregister_netdevice: waiting|\[phantun\]"
+)
+# Reported by test_kernel_reports_no_deprecated_interfaces instead of by every test.
+DEPRECATED_INTERFACE = re.compile(r"\[phantun\].*deprecated")
 
 
-@pytest.fixture(scope="function")
+def kernel_problems(lines):
+    return [
+        line
+        for line in lines
+        if KERNEL_PROBLEM.search(line) and not line.startswith("phantun: ") and not DEPRECATED_INTERFACE.search(line)
+    ]
+
+
+@pytest.fixture(autouse=True)
+def guest_state(vm):
+    """Clean up the guest after each test, and fail the test if the kernel reported a problem.
+
+    The module is unloaded before the log is checked, so that a problem in its
+    teardown is attributed to the test that caused it.
+    """
+    log = KernelLog(vm)
+    yield log
+    vm.reset_guest(log)
+    problems = kernel_problems(log.read())
+    log.close()
+    if problems:
+        pytest.fail("the kernel reported problems:\n" + "\n".join(problems))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Attach the module's counters and the test's kernel log to a failure."""
+    report = (yield).get_result()
+    if not report.failed or "guest_state" not in getattr(item, "funcargs", {}):
+        return
+    try:
+        counters = item.funcargs["vm"].agent.call("stats")
+        log = item.funcargs["guest_state"].read()
+    except (OSError, RuntimeError) as exc:
+        report.sections.append(("guest state", f"unavailable: {exc}"))
+        return
+    report.sections.append(("nonzero module counters", "\n".join(f"{k} = {v}" for k, v in counters.items() if v)))
+    report.sections.append(("kernel log during the test", "\n".join(log)))
+
+
+@pytest.fixture
 def dmesg(vm):
-    return DmesgMonitor(vm.dmesg_file_path)
+    return KernelLog(vm)
 
 
 @pytest.fixture(scope="session")

@@ -93,10 +93,13 @@ Logs are automatically saved to `$TMPDIR/phantun-test-logs/YYYYMMDD_HHMMSS_<pid>
 
 - `tests/conftest.py`: Core framework. Provides:
   - `vm`: manages the virtme-ng / QEMU lifecycle (4G guest RAM, no `microvm`: its interrupt handling can hang the SSH connection). `vm.run()` raises `subprocess.TimeoutExpired` after 300s unless given another `timeout=`
-  - `phantun_module`: installs via DKMS once per session and reloads module parameters through `/etc/modprobe.d/phantun.conf`
-  - `dmesg`: waits for new kernel log lines
+  - `phantun_module`: installs via DKMS once per session and reloads module parameters through `/etc/modprobe.d/phantun.conf`. Unloading must succeed; otherwise the next test would run with the old parameters
+  - `guest_state` (automatic): after each test, kills leftover guest processes, deletes all network namespaces and unloads the module. It then fails the test if the kernel logged a problem since the test started: `WARNING:`, `BUG`, a leaked device reference, or any message from outside the module that names a `[phantun]` symbol
+  - `dmesg`: waits for new kernel log lines. Reads are synchronous, so it can also show that a message was not logged
+  - A failed test's report includes the nonzero module counters and the kernel log since the test started
   - `ipv6_runtime`: skips the test unless this module build loads with `ip_families=ipv6`; request it with `@pytest.mark.usefixtures("ipv6_runtime")`
 - `tests/helpers.py`: Shared helper API for namespaces, guest scenario execution, nft probes, module loading, and module stat reads.
+- `tests/guest_agent.py`, `tests/guest/agent.py`: host and guest side of one long-lived helper process per VM. It reads module and nft counters and the kernel log, and it polls for conditions on the guest's clock instead of through SSH round trips.
 - `tests/nixos.py`: NixOS host support, see [Running on NixOS](#running-on-nixos).
 - `tests/guest/bootstrap.py`: repairs ownership and permissions of the Arch and NixOS pre-auth chroots inside the guest.
 - `tests/guest/scenarios.py`: Small checked-in guest-side Python scenarios used by the tests.
