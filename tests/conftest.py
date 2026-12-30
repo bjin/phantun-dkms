@@ -15,8 +15,21 @@ from pathlib import Path
 from datetime import datetime
 
 import nixos
+from endpoints import Endpoint, RawPeer, UdpSocket
 from guest_agent import GuestAgent, KernelLog
-from helpers import require_runtime_ipv6_support
+from helpers import (
+    NS_A,
+    NS_ADDR_A,
+    NS_ADDR_B,
+    NS_B,
+    PORTS_A,
+    RAW_PEER_PORT,
+    VETH_A,
+    VETH_B,
+    ensure_netns_topology,
+    load_managed_module,
+    require_runtime_ipv6_support,
+)
 
 
 def pytest_addoption(parser):
@@ -474,3 +487,24 @@ def ipv6_runtime(phantun_module):
     # Request via @pytest.mark.usefixtures("ipv6_runtime") on tests that need
     # this module build to load with ip_families=ipv6.
     require_runtime_ipv6_support(phantun_module)
+
+
+@pytest.fixture
+def raw_link(phantun_module, vm):
+    """Return a function that loads the module and connects it to a scripted peer.
+
+    It returns (app, peer): a UDP application socket on a managed port in NS_A, and
+    a RawPeer in NS_B on an unmanaged port. Handshake and keepalive timers are long
+    by default, so that the module only sends what the test provokes.
+    """
+
+    def connect(**module_options):
+        load_managed_module(
+            phantun_module, **{"handshake_timeout_ms": 30000, "keepalive_interval_sec": 600, **module_options}
+        )
+        ensure_netns_topology(vm)
+        module = Endpoint(NS_A, VETH_A, NS_ADDR_A, PORTS_A[0])
+        remote = Endpoint(NS_B, VETH_B, NS_ADDR_B, RAW_PEER_PORT)
+        return UdpSocket(vm, module, remote), RawPeer(vm, remote, module)
+
+    return connect

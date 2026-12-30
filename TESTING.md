@@ -95,11 +95,14 @@ Logs are automatically saved to `$TMPDIR/phantun-test-logs/YYYYMMDD_HHMMSS_<pid>
   - `vm`: manages the virtme-ng / QEMU lifecycle (4G guest RAM, no `microvm`: its interrupt handling can hang the SSH connection). `vm.run()` raises `subprocess.TimeoutExpired` after 300s unless given another `timeout=`
   - `phantun_module`: installs via DKMS once per session and reloads module parameters through `/etc/modprobe.d/phantun.conf`. Unloading must succeed; otherwise the next test would run with the old parameters
   - `guest_state` (automatic): after each test, kills leftover guest processes, deletes all network namespaces and unloads the module. It then fails the test if the kernel logged a problem since the test started: `WARNING:`, `BUG`, a leaked device reference, or any message from outside the module that names a `[phantun]` symbol
+  - `raw_link`: loads the module and returns a UDP application socket next to it and a scripted fake-TCP peer facing it, see [Scripted peer](#scripted-peer)
   - `dmesg`: waits for new kernel log lines. Reads are synchronous, so it can also show that a message was not logged
   - A failed test's report includes the nonzero module counters and the kernel log since the test started
   - `ipv6_runtime`: skips the test unless this module build loads with `ip_families=ipv6`; request it with `@pytest.mark.usefixtures("ipv6_runtime")`
 - `tests/helpers.py`: Shared helper API for namespaces, guest scenario execution, nft probes, module loading, and module stat reads.
 - `tests/guest_agent.py`, `tests/guest/agent.py`: host and guest side of one long-lived helper process per VM. It reads module and nft counters and the kernel log, and it polls for conditions on the guest's clock instead of through SSH round trips.
+- `tests/endpoints.py`: `UdpSocket` and `RawPeer`, the endpoints behind `raw_link`.
+- `tests/guest/wire.py`: IPv4/IPv6/TCP packet codec, used by the host tests and the guest scripts.
 - `tests/nixos.py`: NixOS host support, see [Running on NixOS](#running-on-nixos).
 - `tests/guest/bootstrap.py`: repairs ownership and permissions of the Arch and NixOS pre-auth chroots inside the guest.
 - `tests/guest/scenarios.py`: Small checked-in guest-side Python scenarios used by the tests.
@@ -135,6 +138,27 @@ odd source offsets. Dedicated coverage of nonlinear layouts, odd offsets,
 source-range rejection, and computed-zero checksums is not part of the
 persistent suite. Those cases were exercised using a temporary kernel probe; no
 reusable probe is checked into this repository.
+
+### Scripted peer
+
+Use `raw_link` for anything that depends on the exact packets of one module endpoint. The test plays the remote side:
+
+```python
+def test_example(raw_link, vm):
+    app, peer = raw_link(handshake_request=REQ)  # module parameters
+    app.send("queued")
+    syn = peer.expect("syn")
+    peer.send("syn|ack", seq=8190, ack=syn.seq + 1)
+    peer.expect("ack", REQ, seq=syn.seq + 1, ack=8191)
+    peer.expect("ack", "queued")
+    peer.expect_silence()
+    assert_module_stats(vm, flows_established=1, rst_sent=0)
+```
+
+- `expect()` is strict: the next segment on the tuple must match. A failure prints the whole exchange.
+- `expect_silence()` proves that the module sent nothing else, without sleeping. It pings the module's kernel behind the peer's last packet. Both pass through the same per-CPU queue in order, so any reply arrives before the ping's. It cannot rule out output from a timer.
+- The peer's port is not managed by the module, and its own kernel never sees the segments, so nothing else answers.
+- The default handshake and keepalive timers are longer than any test. Set them to test retransmissions.
 
 ### Where new tests and helpers go
 

@@ -19,6 +19,8 @@ NS6_ADDR_A = "fd00:200::1"
 NS6_ADDR_B = "fd00:200::2"
 PORTS_A = (2222, 4444)
 PORTS_B = (3333, 5555)
+# Not managed by the module: the raw peer is not another module endpoint.
+RAW_PEER_PORT = 45000
 
 # Default selector and shaping payloads for tests that do not exercise the
 # selector or payload parsing themselves.
@@ -292,6 +294,14 @@ def read_module_stats(vm):
 
 def read_module_stat(vm, name):
     return read_module_stats(vm)[name]
+
+
+def assert_module_stats(vm, **expected):
+    """Compare counters with exact values. Loading the module resets them to zero."""
+    stats = read_module_stats(vm)
+    wrong = {name: stats[name] for name, value in expected.items() if stats[name] != value}
+    if wrong:
+        pytest.fail(f"expected {expected!r}, but got {wrong!r} in {stats!r}")
 
 
 def wait_for_stat(vm, name, comparison, value, timeout=10, reason=None):
