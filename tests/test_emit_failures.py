@@ -850,3 +850,43 @@ def test_queued_established_payload_emit_failure_frees_skb_and_does_not_send_rst
             if proc is not None and proc.proc.poll() is None:
                 proc.terminate()
         cleanup_netns_topology(vm)
+
+
+def test_reinjection_pressure_drops_datagrams_but_keeps_flow(raw_link, vm):
+    burst, backlog = 15, 20
+    app, peer = raw_link()
+    peer.open(4095)
+    default_backlog = vm.run("sysctl -n net.core.netdev_max_backlog").stdout.strip()
+    # netem releases the burst from one softirq, so all of it is queued before the
+    # module sees any. Its ACKs and reinjected datagrams then compete for the rest
+    # of the same per-CPU backlog.
+    run_in_netns(vm, NS_B, ["tc", "qdisc", "add", "dev", VETH_B, "root", "netem", "delay", "50ms"])
+    vm.run(f"sysctl -qw net.core.netdev_max_backlog={backlog}")
+    sent = delivered = failed = 0
+    try:
+        for _ in range(10):
+            payloads = [f"datagram-{sent + index:03}" for index in range(burst)]
+            frames = []
+            for payload in payloads:
+                frames.append(peer.build("ack", payload))
+                peer.seq += len(payload)
+            peer.transmit(frames)
+            sent += burst
+            # Every datagram is either delivered or counted. A barrier would not do:
+            # the answer to its ping could be dropped by the same full backlog.
+            deadline = time.monotonic() + 10
+            while delivered + failed < sent:
+                assert time.monotonic() < deadline, f"{delivered} delivered + {failed} failed of {sent} sent"
+                delivered += len(vm.agent.call("udp_recv", id=app.id, count=burst, timeout=0.2))
+                failed = read_module_stats(vm)["udp_reinject_failed_dropped"]
+            if failed:
+                break
+    finally:
+        vm.run(f"sysctl -qw net.core.netdev_max_backlog={default_backlog}")
+        run_in_netns(vm, NS_B, ["tc", "qdisc", "del", "dev", VETH_B, "root"])
+    assert 0 < failed < sent
+    assert_module_stats(vm, udp_packets_dropped=failed, flows_created=1, flows_current=1, rst_sent=0)
+    assert delivered == sent - failed
+
+    peer.send_data("after-pressure")
+    app.expect("after-pressure")

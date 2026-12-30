@@ -32,38 +32,6 @@ RESP = "HSRESP42"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 GUEST_SCENARIOS = str(PROJECT_ROOT / "tests/guest/scenarios.py")
-MODULE_STAT_NAMES = (
-    "flows_created",
-    "flows_established",
-    "flows_current",
-    "half_open_rejected",
-    "handshake_retries_exhausted",
-    "established_liveness_timeouts",
-    "replacements_accepted",
-    "replacement_quarantine_dropped",
-    "replacement_protect_dropped",
-    "retired_evicted",
-    "collisions_won",
-    "collisions_lost",
-    "request_payloads_injected",
-    "response_payloads_injected",
-    "shaping_payloads_dropped",
-    "rst_sent",
-    "idle_acks_suppressed",
-    "route_cache_hits",
-    "route_cache_misses",
-    "udp_packets_queued",
-    "udp_packets_dropped",
-    "udp_queue_full_dropped",
-    "udp_raw_inbound_dropped",
-    "udp_translation_failed_dropped",
-    "udp_reinject_failed_dropped",
-    "tcp_protocol_rejected",
-    "tcp_misaligned_syn_rejected",
-    "tcp_unknown_tuple_rejected",
-    "bad_checksum_dropped",
-    "oversized_payloads_dropped",
-)
 
 
 class GuestProcess:

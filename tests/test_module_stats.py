@@ -1,18 +1,18 @@
 """sysfs stats counters and skb drop attribution."""
 
-import time
+import re
 
 import pytest
 
 from helpers import (
     MANAGED_LOCAL_PORTS,
-    MODULE_STAT_NAMES,
     NS_A,
     NS_ADDR_A,
     NS_ADDR_B,
     NS_B,
     PORTS_A,
     PORTS_B,
+    PROJECT_ROOT,
     REQ,
     RESP,
     assert_completed,
@@ -63,9 +63,6 @@ def test_sysfs_stats_exist_and_increment(phantun_module, vm):
         handshake_response=RESP,
     )
     initial = read_module_stats(vm)
-    missing = [name for name in MODULE_STAT_NAMES if name not in initial]
-    if missing:
-        pytest.fail(f"missing module stats: {missing!r}")
     if any(value != 0 for value in initial.values()):
         pytest.fail(f"expected fresh module stats to start at zero, got {initial!r}")
 
@@ -139,92 +136,47 @@ def test_sysfs_stats_exist_and_increment(phantun_module, vm):
         pytest.fail(f"expected at least one shaping payload drop, got {stats!r}")
 
 
-def test_translated_udp_does_not_hit_kfree_skb_tracepoint(symbolic_kfree_skb_module, vm):
-    tracefs, phantun_module = symbolic_kfree_skb_module
+def test_stats_match_the_documented_counters(phantun_module, vm):
+    phantun_module.load(managed_local_ports=1234)
+    section = (PROJECT_ROOT / "README.md").read_text().split("## Runtime stats")[1].split("\n## ")[0]
+    documented = set(re.findall(r"^\| `(\w+)` \|", section, re.M))
+    assert set(read_module_stats(vm)) == documented
 
-    phantun_module.load(managed_netns="all", managed_local_ports=MANAGED_LOCAL_PORTS)
-    ensure_netns_topology(vm)
 
-    src_port = PORTS_A[0]
-    dst_port = PORTS_B[0]
+def test_translated_udp_does_not_hit_kfree_skb_tracepoint(symbolic_kfree_skb_module, raw_link, vm):
+    tracefs, _ = symbolic_kfree_skb_module
+    app, peer = raw_link(handshake_request=REQ, handshake_response=RESP)
     enable_path = f"{tracefs}/events/skb/kfree_skb/enable"
     tracing_on_path = f"{tracefs}/tracing_on"
+
+    def module_drops():
+        # Drop events that name a call site in the module, whatever function it is.
+        trace = vm.run(["cat", f"{tracefs}/trace"]).stdout
+        return [line for line in trace.splitlines() if "kfree_skb:" in line and "[phantun]" in line]
 
     # Snapshot global tracing state so the suite never leaves it altered.
     saved_tracing_on = vm.run(["cat", tracing_on_path]).stdout.strip()
     saved_enable = vm.run(["cat", enable_path]).stdout.strip()
-
     try:
-        vm.run(f"echo 1 > {enable_path}")
-        vm.run(f"echo 1 > {tracing_on_path}")
-        vm.run(f"echo > {tracefs}/trace")
+        vm.run(f"echo 1 > {enable_path}; echo 1 > {tracing_on_path}; echo > {tracefs}/trace")
+        # Consuming a translated packet is not a drop: the queued datagram, a hidden
+        # hint, and data in both directions on the established flow.
+        app.send("queued")
+        peer.accept(4095, final_payload=REQ)
+        peer.expect("ack", "queued")
+        peer.send_data(RESP)
+        peer.send_data("inbound")
+        app.expect("inbound")
+        app.send("outbound")
+        peer.drop_pure_acks()
+        peer.expect("ack", "outbound")
+        assert module_drops() == []
 
-        # Clean phase: a normally translated round trip. Both converted sites
-        # (phantun_local_out established tail, phantun_flush_queued_udp tail)
-        # must free the consumed skb via consume_skb, so neither location may
-        # appear as a kfree_skb (drop) event.
-        server = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "echo_server",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "count": 1,
-                "timeout_sec": 15,
-            },
-        )
-        client = run_netns_scenario(
-            vm,
-            NS_A,
-            "echo_client",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["clean"],
-                "timeout_sec": 15,
-            },
-        )
-        assert_completed(client, "clean-phase echo client")
-        server_result = server.communicate(timeout=20)
-        assert_completed(server_result, "clean-phase echo server")
-
-        trace = vm.run(["cat", f"{tracefs}/trace"]).stdout
-        offending = [
-            line for line in trace.splitlines() if "phantun_local_out" in line or "phantun_flush_queued_udp" in line
-        ]
-        if offending:
-            pytest.fail("translated UDP hit the kfree_skb drop tracepoint:\n" + "\n".join(offending))
-
-        # Drop phase: an oversized payload on the same tuple is a genuine drop
-        # and must still be visible to drop monitors via kfree_skb.
-        vm.run(f"echo > {tracefs}/trace")
-        oversized = run_netns_scenario(
-            vm,
-            NS_A,
-            "send_many",
-            {
-                "bind_addr": NS_ADDR_A,
-                "bind_port": src_port,
-                "target_addr": NS_ADDR_B,
-                "target_port": dst_port,
-                "payloads": ["X" * 1470],
-            },
-        )
-        assert_completed(oversized, "oversized drop-phase send")
-
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            trace = vm.run(["cat", f"{tracefs}/trace"]).stdout
-            if any("phantun_local_out" in line for line in trace.splitlines()):
-                break
-            time.sleep(0.5)
-        else:
-            pytest.fail("oversized-drop kfree_skb event at phantun_local_out never appeared")
+        # A payload that cannot be translated is one, and drop monitors must see it.
+        app.send("X" * 1470)
+        peer.expect_silence()
+        assert len(module_drops()) == 1
     finally:
         vm.run(f"echo {saved_tracing_on} > {tracing_on_path}", check=False)
         vm.run(f"echo {saved_enable} > {enable_path}", check=False)
         vm.run(f"echo > {tracefs}/trace", check=False)
-        cleanup_netns_topology(vm)
