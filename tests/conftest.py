@@ -459,16 +459,14 @@ class PhantunModule:
 
     def load(self, **kwargs):
         """Reload the module. A parameter that is None is left at its default."""
+        self.try_load(**kwargs).check_returncode()
+
+    def try_load(self, **kwargs):
+        """Like load(), but return the result of modprobe instead of raising."""
         self.unload()
-        opts = [f"{k}={v}" for k, v in kwargs.items() if v is not None]
-        opts_str = " ".join(opts)
-
-        if opts_str:
-            self.vm.run(f"echo 'options {self.mod_name} {opts_str}' > /etc/modprobe.d/phantun.conf")
-        else:
-            self.vm.run(["rm", "-f", "/etc/modprobe.d/phantun.conf"])
-
-        self.vm.run(["modprobe", "-v", self.mod_name])
+        opts = " ".join(f"{k}={v}" for k, v in kwargs.items() if v is not None)
+        self.vm.run(f"echo {shlex.quote(f'options {self.mod_name} {opts}')} > /etc/modprobe.d/phantun.conf")
+        return self.vm.run(["modprobe", "-v", self.mod_name], check=False)
 
     def unload(self):
         # If unloading fails, the next modprobe is a no-op that succeeds, and the

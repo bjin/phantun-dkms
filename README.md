@@ -291,6 +291,9 @@ Validation rules:
 | `replacement_quarantine_ms` | `3000` | Non-sliding previous-generation quarantine window after established tuple replacement. Matching old-generation packets are silently dropped; bare SYNs are exempt and use state-specific duplicate/replacement handling. |
 | `replacement_protect_ms` | `0` (auto) | Established-initiator bare-SYN replacement protection window. During the window, aligned bare replacement SYNs to an established initiator are silently dropped to suppress stale simultaneous-initiation loser SYNs. After the window expires, normal replacement handling resumes. |
 
+Every numeric parameter must be greater than zero, except `reopen_guard_bytes`
+and `replacement_protect_ms`.
+
 During a fresh handshake, ordinary stale ACK/data (ACK required, optional PSH,
 no SYN/RST/FIN/URG) is silently ignored instead of resetting the tuple and losing
 queued UDP. Exact valid completion still wins. Malformed controls, different
@@ -343,7 +346,7 @@ new activity and are collected against their retained activity timestamp.
 
 Malformed `hex:` payloads reject module load. Malformed `base64:` payloads reject module load when the target kernel provides Base64 decode; on kernels without in-kernel Base64 support, Base64 payloads are ignored with a kernel warning.
 
-Payload length is validated against the fake-TCP payload limit for the smallest enabled family. When IPv6 is enabled, the IPv6 limit is used even if the operator expects only IPv4 flows.
+The kernel accepts at most 1024 characters for a string parameter, including the prefix. That allows a payload of 1024 bytes as a plain string, 510 as `hex:`, or 762 as `base64:`, which always fits the fake-TCP payload limit of either family.
 
 ## Common setups
 
@@ -436,6 +439,11 @@ resulting datagram, not the entire superframe.
 A smaller path MTU can impose a lower usable limit; a jumbo MTU does not raise
 these caps. Budget the application's encapsulation headers as well when setting
 a tunnel MTU.
+
+An inbound payload may be slightly larger, up to what a UDP datagram can carry
+in a 1500-byte IP packet: 1472 bytes over IPv4 or 1452 over IPv6. The module
+never sends that much itself. A larger one resets the flow and counts in
+`oversized_payloads_dropped`.
 
 ### IPv4 reverse-path filtering
 

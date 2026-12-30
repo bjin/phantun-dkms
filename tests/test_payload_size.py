@@ -162,24 +162,37 @@ def test_ipv6_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
         cleanup_netns_topology(vm)
 
 
-def test_oversized_outbound_udp_is_dropped_without_tearing_down_flow(raw_link, vm):
-    app, peer = raw_link()
+def set_link_mtu(vm, mtu):
+    for namespace, device in ((NS_A, VETH_A), (NS_B, VETH_B)):
+        run_in_netns(vm, namespace, ["ip", "link", "set", device, "mtu", str(mtu)])
+
+
+def test_outbound_payload_cap_does_not_depend_on_mtu(family_link, vm):
+    app, peer = family_link()
+    cap = 1440 if ":" in peer.module.addr else 1460
+    # With the default MTU, the route would refuse the same packets.
+    set_link_mtu(vm, 3000)
     app.send("first")
     peer.accept(PEER_ISN, final_payload="first")
-    app.send("X" * 1470)
+    app.send("X" * cap)
+    peer.expect("ack", "X" * cap)
+    assert_module_stats(vm, oversized_payloads_dropped=0, udp_packets_dropped=0)
+
+    app.send("X" * (cap + 1))
     peer.expect_silence()
     assert_module_stats(vm, oversized_payloads_dropped=1, udp_packets_dropped=1, flows_current=1)
-    app.send("second")
-    peer.expect("ack", "second")
+    app.send("last")
+    peer.expect("ack", "last")
     assert_module_stats(vm, flows_created=1, rst_sent=0)
 
 
-def test_path_mtu_payload_drop_keeps_established_flow_alive(raw_link, vm):
-    app, peer = raw_link()
+def test_path_mtu_payload_drop_keeps_established_flow_alive(family_link, vm):
+    app, peer = family_link()
     app.send("open")
     peer.accept(PEER_ISN, final_payload="open")
     run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "1300"])
-    run_in_netns(vm, NS_A, ["ip", "route", "replace", f"{NS_ADDR_B}/32", "dev", VETH_A, "mtu", "lock", "1300"])
+    if ":" not in peer.module.addr:
+        run_in_netns(vm, NS_A, ["ip", "route", "replace", f"{NS_ADDR_B}/32", "dev", VETH_A, "mtu", "lock", "1300"])
     app.send("X" * 1350)
     peer.expect_silence()
     assert_module_stats(vm, oversized_payloads_dropped=1, flows_current=1)
@@ -190,15 +203,27 @@ def test_path_mtu_payload_drop_keeps_established_flow_alive(raw_link, vm):
 
 
 @pytest.mark.parametrize("state", ["established", "final_ack"])
-def test_oversized_inbound_payload_is_rejected_and_counted(raw_link, vm, state):
-    app, peer = raw_link()
-    for namespace, device in ((NS_A, VETH_A), (NS_B, VETH_B)):
-        run_in_netns(vm, namespace, ["ip", "link", "set", device, "mtu", "3000"])
-    if state == "established":
-        peer.open(PEER_ISN)
-    else:
-        peer.half_open(PEER_ISN)
-    peer.send_data("X" * 2000)
+def test_inbound_payload_cap(family_link, vm, state):
+    app, peer = family_link()
+    # The largest datagram that fits a 1500-byte packet with a UDP header.
+    cap = 1452 if ":" in peer.module.addr else 1472
+    set_link_mtu(vm, 3000)
+
+    def connect(isn):
+        if state == "established":
+            peer.open(isn)
+        else:
+            peer.half_open(isn)
+
+    connect(PEER_ISN)
+    peer.send_data("X" * cap)
+    app.expect("X" * cap)
+    assert_module_stats(vm, oversized_payloads_dropped=0, flows_established=1)
+    peer.send("rst")
+    peer.drop_pure_acks()
+
+    connect(PEER_ISN * 2)
+    peer.send_data("X" * (cap + 1))
     peer.expect("rst|ack")
     peer.expect_silence()
     app.expect_nothing()

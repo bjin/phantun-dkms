@@ -720,6 +720,11 @@ consumed/dropped without a size error or PMTU feedback to the original UDP
 socket, incrementing both `oversized_payloads_dropped` and `udp_packets_dropped`.
 The limit applies per datagram after UDP GSO segmentation.
 
+Inbound, the cap is the largest datagram that can be reinjected as a 1500-byte
+IP packet with a UDP header: 1472 bytes over IPv4 or 1452 over IPv6. An
+`ESTABLISHED` packet or a final `ACK` with a larger payload is answered with
+`RST|ACK`, destroys the flow, and increments `oversized_payloads_dropped`.
+
 ### 8.2 Inbound fake-TCP interception
 
 | Item | Value |
@@ -866,6 +871,7 @@ Design constraints:
 - `ip_families` is one of `both`, `ipv4`, `ipv6`; default `both`
 - `managed_netns` is one of `init`, `all`; default `init`
 - `reopen_guard_bytes < 2^30`
+- every other numeric parameter is greater than zero, except `replacement_protect_ms`, where zero selects the automatic value
 - malformed explicit `hex:`/`base64:` shaping payloads are load errors; unsupported Base64 decode on older kernels remains a warned no-payload fallback
 
 Future control plane direction:

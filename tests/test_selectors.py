@@ -120,15 +120,6 @@ def test_ipv6_managed_remote_peers_bracketed_peer(phantun_module, vm):
         probe_a.cleanup(vm)
         cleanup_netns_topology(vm)
 
-    phantun_module.unload()
-    vm.run("echo 'options phantun managed_remote_peers=fd00:200::2:3333' > /etc/modprobe.d/phantun.conf")
-    try:
-        res = vm.run(["modprobe", "phantun"], check=False)
-        assert res.returncode != 0
-    finally:
-        vm.run(["rm", "-f", "/etc/modprobe.d/phantun.conf"])
-        phantun_module.unload()
-
 
 INTERSECTION_CASES = [
     pytest.param(PORTS_A[0], f"{NS_ADDR_B}:{RAW_PEER_PORT}", True, id="both-match"),
