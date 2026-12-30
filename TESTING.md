@@ -119,23 +119,23 @@ Test modules are grouped by the behavior under test, not by address family; IPv6
 |---|---|
 | `tests/test_module_lifecycle.py` | Kernel-version sanity, DKMS-installed module load, unload, and reload |
 | `tests/test_configure_probes.py` | `configure` kbuild feature probes give the same `config.h` with `KCFLAGS=-Werror` (stand-in for `CONFIG_WERROR=y` kernels such as OpenWrt's); warnings a probe-free module already raises under the test compiler are demoted |
-| `tests/test_module_params.py` | Load-time parameter parsing and rejection (shaping payload encodings and sizes, `reopen_guard_bytes`, timers, selectors, `managed_netns`) and derived settings such as auto `replacement_protect_ms` |
-| `tests/test_module_stats.py` | `/sys/module/phantun/stats/*` counters and `skb:kfree_skb` drop attribution |
+| `tests/test_module_params.py` | Load-time parameter parsing and rejection (ports, peers, list lengths, enumerations, zero and oversized numbers, shaping payload encodings and sizes) and derived settings such as auto `replacement_protect_ms` |
+| `tests/test_module_stats.py` | `/sys/module/phantun/stats/*` counters, their agreement with README.md, and `skb:kfree_skb` drop attribution |
 | `tests/test_port_reservation.py` | `reserved_local_ports` TCP reservations across selector modes, namespaces, and address families |
-| `tests/test_selectors.py` | Which traffic is owned: `managed_local_ports`, `managed_remote_peers`, `managed_netns`, `ip_families`, loopback, and dropping raw UDP sent to owned ports (fragments, IPv6 Destination Options) |
-| `tests/test_translation.py` | Basic UDP to fake-TCP translation: IPv4/IPv6 ping-pong, echo, four concurrent channels, zero-length UDP |
+| `tests/test_selectors.py` | Which traffic is owned in both directions: `managed_local_ports`, `managed_remote_peers`, both together, `managed_netns`, `ip_families`, loopback, and dropping raw UDP sent to owned ports (fragments, IPv6 Destination Options) |
+| `tests/test_translation.py` | Basic UDP to fake-TCP translation: IPv4/IPv6 ping-pong, echo, four concurrent channels, zero-length UDP; sequence accounting across the wrap at 2^32; delivery of reordered, duplicated and gapped datagrams |
 | `tests/test_checksums.py` | Generated fake-TCP checksum state, reinjected UDP checksums at payload and GSO boundaries in both families, inbound bad-checksum drops |
-| `tests/test_payload_size.py` | Established-flow UDP GSO superframes, oversized and path-MTU payloads in both directions |
-| `tests/test_netfilter.py` | Coexistence with conntrack/firewall policies, reinjection-cookie trust, forwarded fake TCP |
+| `tests/test_payload_size.py` | Established-flow UDP GSO superframes, payload caps in both directions on a jumbo path, path-MTU drops |
+| `tests/test_netfilter.py` | Coexistence with conntrack/firewall policies, reinjection-cookie trust, forwarded fake TCP and raw UDP |
 | `tests/test_metadata_routing.py` | Mark, DSCP, traffic class, UID, and oif propagation to fake TCP and route-cache keying |
-| `tests/test_topology.py` | Secondary, deprecated, and link-local addresses; route changes, device down, and address removal |
-| `tests/test_handshake_half_open.py` | SYN and SYN\|ACK loss retries, number and spacing of retransmissions, retry exhaustion under continued stale ACK/data, half-open limits, queued UDP survival and exactly-once delivery through recovery |
+| `tests/test_topology.py` | Secondary, deprecated, and link-local addresses; route changes, device down and removal, IPv4/IPv6 address removal, and unrelated address changes that must keep the flow |
+| `tests/test_handshake_half_open.py` | SYN and SYN\|ACK loss retries, number and spacing of retransmissions, duplicate SYNs, retry exhaustion under continued stale ACK/data, half-open limits, queued UDP survival and exactly-once delivery through recovery |
 | `tests/test_handshake_shaping.py` | First and delayed one-shot hint hiding, mandatory control ACKs, reply progress with lost hints and no extra client data, handshake-only queue release, consumed-slot sequence reuse with missing history, ordinary application duplicates, and best-effort half-space retirement of an unconsumed slot |
-| `tests/test_emit_failures.py` | Local fake-TCP send failures in each handshake and established state (terminal sender `OUTPUT` drops), and transient shaping-output queue pressure without blocking application replies |
+| `tests/test_emit_failures.py` | Local fake-TCP send failures in each handshake and established state (terminal sender `OUTPUT` drops), transient shaping-output queue pressure without blocking application replies, and full receive backlog on UDP reinjection |
 | `tests/test_packet_logging.py` | Bounded warning and replacement-info output under real packet floods, continued event accounting, and UDP delivery/recovery |
-| `tests/test_liveness.py` | Healthy idle survival, periodic probes despite successful/failed output, bidirectional payload-loss survival over a delayed live control path, half-open queued UDP recovery before hard idle, inbound-loss timeout and reinitiation, idle-ACK suppression |
+| `tests/test_liveness.py` | Healthy idle survival past the hard-idle timeout, hard-idle expiry, periodic probes despite successful/failed output, bidirectional payload-loss survival over a delayed live control path, half-open queued UDP recovery before hard idle, inbound-loss timeout and reinitiation, idle-ACK suppression |
 | `tests/test_replacement.py` | Simultaneous-open collisions and late-handoff completion with queued UDP, protected admission under remote saturation, established generation replacement and protection, quarantine, reordered opener retry and data recovery, retired-record eviction |
-| `tests/test_inbound_validation.py` | Inbound flag, ACK, and sequence validation; wrong-final-ACK retention followed by valid completion; unknown-tuple RSTs |
+| `tests/test_inbound_validation.py` | In both address families: inbound flag, ACK, alignment, and sequence validation in each state; ISN generation and collision ties; wrong-final-ACK retention followed by valid completion; RSTs from the peer and for unknown tuples |
 | `tests/test_wireguard.py` | End-to-end kernel WireGuard over IPv4 and IPv6 underlays, endpoint roaming, TIME_WAIT ACK metadata |
 
 The raw-IP checksum cases in `tests/test_checksums.py` verify packet bytes
@@ -168,7 +168,7 @@ def test_example(raw_link, vm):
 
 ### Where new tests and helpers go
 
-- Add a test to the module that owns the behavior it asserts. An IPv6 variant goes next to its IPv4 counterpart and requests `ipv6_runtime`.
+- Add a test to the module that owns the behavior it asserts. An IPv6 variant goes next to its IPv4 counterpart and requests `ipv6_runtime`. Use `family_link` instead of `raw_link` to run a scripted-peer test in both families.
 - Helpers used by more than one test module live in `tests/helpers.py`; helpers used by a single module stay in that module. Test modules never import from other `test_*.py` modules.
 - Shared defaults in `tests/helpers.py`:
   - `MANAGED_LOCAL_PORTS`, `REQ`, `RESP`: standard selector and shaping payloads.
