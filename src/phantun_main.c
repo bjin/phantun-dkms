@@ -1084,7 +1084,7 @@ static unsigned int phantun_local_out_segment_gso(void *priv, struct sk_buff *sk
     if (skb->protocol == htons(ETH_P_IPV6))
         features = NETIF_F_SG | NETIF_F_IPV6_CSUM;
 
-    segs = __skb_gso_segment(skb, features, true);
+    segs = SKB_GSO_SEGMENT_COMPAT(skb, features, true);
     if (IS_ERR_OR_NULL(segs)) {
         err = IS_ERR(segs) ? PTR_ERR(segs) : -EINVAL;
         pht_pr_warn_rl("failed to segment outbound UDP GSO skb: %ld\n", err);
@@ -1405,7 +1405,7 @@ static unsigned int phantun_pre_routing_segment_gso(void *priv, struct sk_buff *
     if (skb->protocol == htons(ETH_P_IPV6))
         features = NETIF_F_SG | NETIF_F_IPV6_CSUM;
 
-    segs = __skb_gso_segment(skb, features, false);
+    segs = SKB_GSO_SEGMENT_COMPAT(skb, features, false);
     if (IS_ERR_OR_NULL(segs)) {
         err = IS_ERR(segs) ? PTR_ERR(segs) : -EINVAL;
         pht_pr_warn_rl("failed to segment inbound TCP GRO skb: %ld\n", err);

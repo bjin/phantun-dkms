@@ -466,6 +466,54 @@ AS_IF([test "x$ac_cv_have_net_gso_h" = xyes], [
   )
 ])
 
+AC_CACHE_CHECK([whether __skb_gso_segment takes 4 arguments], [ac_cv_have_skb_gso_segment_4args], [
+  conftest_dir="$ac_pwd/conftest-kbuild-$$"
+
+  rm -rf "$conftest_dir" ||
+    AC_MSG_FAILURE([failed to remove $conftest_dir])
+  mkdir -p "$conftest_dir" ||
+    AC_MSG_FAILURE([failed to create $conftest_dir])
+
+  trap 'rm -rf "$conftest_dir"' 0 1 2 15
+
+  cat >"$conftest_dir/Makefile" <<'EOF'
+obj-m := conftest.o
+EOF
+
+  cat >"$conftest_dir/conftest.c" <<'EOF'
+#include <linux/module.h>
+#include <net/gso.h>
+
+static int conftest_skb_gso_segment_4args(void)
+{
+    struct sk_buff *skb = NULL;
+
+    return __skb_gso_segment(skb, 0, true, 0) != NULL;
+}
+
+module_init(conftest_skb_gso_segment_4args);
+MODULE_LICENSE("GPL");
+EOF
+
+  if ${MAKE-make} -C "$KDIR" M="$conftest_dir" modules \
+      >"$conftest_dir/build.log" 2>&1; then
+    ac_cv_have_skb_gso_segment_4args=yes
+  else
+    cat "$conftest_dir/build.log" >&5
+    ac_cv_have_skb_gso_segment_4args=no
+  fi
+
+  rm -rf "$conftest_dir"
+  trap - 0 1 2 15
+])
+
+AS_IF([test "x$ac_cv_have_skb_gso_segment_4args" = xyes], [
+  AC_DEFINE(
+    [HAVE_SKB_GSO_SEGMENT_4ARGS], [1],
+    [Define to 1 if __skb_gso_segment takes 4 arguments]
+  )
+])
+
 AC_CACHE_CHECK([for dst_rt6_info], [ac_cv_have_dst_rt6_info], [
   conftest_dir="$ac_pwd/conftest-kbuild-$$"
 

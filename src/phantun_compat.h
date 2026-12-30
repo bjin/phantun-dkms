@@ -49,6 +49,17 @@
 #define PHANTUN_HAVE_BASE64_DECODE 0
 #endif
 
+/* Linux 7.4 added max_segs, which lets one output skb carry several segments.
+ * Zero keeps the full segmentation that per-packet translation relies on.
+ */
+#ifdef HAVE_SKB_GSO_SEGMENT_4ARGS
+#define SKB_GSO_SEGMENT_COMPAT(skb, features, tx_path)                                             \
+    __skb_gso_segment((skb), (features), (tx_path), 0)
+#else
+#define SKB_GSO_SEGMENT_COMPAT(skb, features, tx_path)                                             \
+    __skb_gso_segment((skb), (features), (tx_path))
+#endif
+
 /* dst_rt6_info() was added after the oldest supported IPv6 kernels. Older
  * kernels embed struct dst_entry at offset 0 in struct rt6_info and open-code
  * the same cast in their IPv6 route helpers.
