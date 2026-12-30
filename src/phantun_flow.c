@@ -534,11 +534,36 @@ static void pht_flow_detach_all(struct pht_flow_table *table, struct list_head *
     }
 }
 
+enum pht_gc_verdict {
+    PHT_GC_KEEP,
+    PHT_GC_PROBE,
+    PHT_GC_IDLE_EXPIRED,
+    PHT_GC_LIVENESS_FAILED,
+};
+
+static enum pht_gc_verdict pht_flow_gc_classify_locked(const struct pht_flow *flow,
+                                                       unsigned long now) {
+    const struct pht_flow_table *table = flow->table;
+
+    lockdep_assert_held(&flow->lock);
+    /* Hard idle wins over liveness, and is the only check for a tombstone. */
+    if (time_after_eq(now, flow->last_activity_jiffies + table->hard_idle_timeout_jiffies))
+        return PHT_GC_IDLE_EXPIRED;
+    if (flow->state == PHT_FLOW_STATE_DEAD)
+        return PHT_GC_KEEP;
+    if (time_after_eq(now, flow->last_inbound_jiffies + table->liveness_timeout_jiffies))
+        return PHT_GC_LIVENESS_FAILED;
+    if (flow->state == PHT_FLOW_STATE_ESTABLISHED &&
+        time_after_eq64(get_jiffies_64(), flow->next_probe_jiffies))
+        return PHT_GC_PROBE;
+    return PHT_GC_KEEP;
+}
+
 /* GC also drives keepalive/liveness policy. On liveness failure, preserve the
  * single queued outbound UDP skb by reinjecting it through LOCAL_OUT so the
  * next pass can reopen the tuple instead of silently dropping the caller's
- * trigger packet. The matching RST is sent later, after the flow is detached
- * and no bucket or flow lock is held.
+ * trigger packet. Only an established flow owes its peer a RST; finalization
+ * sends it after the flow is detached and no bucket or flow lock is held.
  */
 static void pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list_head *expired,
                                        struct list_head *keepalives,
@@ -554,60 +579,40 @@ static void pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list
         spin_lock_bh(&bucket->lock);
         pht_flow_retired_purge_expired_locked(bucket, now);
         hlist_for_each_entry_safe(flow, tmp, &bucket->head, hnode) {
-            bool expired_flow = false;
-            bool send_keepalive = false;
-            bool is_liveness_failure = false;
-            bool established_liveness_failure = false;
-            spin_lock(&flow->lock);
-            if (flow->state == PHT_FLOW_STATE_DEAD) {
-                if (time_after_eq(now,
-                                  flow->last_activity_jiffies + table->hard_idle_timeout_jiffies)) {
-                    expired_flow = true;
-                }
-            } else {
-                bool hard_expired = time_after_eq(now, flow->last_activity_jiffies +
-                                                           table->hard_idle_timeout_jiffies);
-                bool liveness_failed = time_after_eq(now, flow->last_inbound_jiffies +
-                                                              table->liveness_timeout_jiffies);
-                if (hard_expired) {
-                    expired_flow = true;
-                } else if (liveness_failed) {
-                    expired_flow = true;
-                    flow->liveness_failed = flow->state == PHT_FLOW_STATE_ESTABLISHED;
-                    established_liveness_failure = flow->liveness_failed;
-                    flow->state = PHT_FLOW_STATE_DEAD;
-                    is_liveness_failure = true;
-                } else if (flow->state == PHT_FLOW_STATE_ESTABLISHED &&
-                           time_after_eq64(get_jiffies_64(), flow->next_probe_jiffies)) {
-                    send_keepalive = true;
-                }
-            }
+            enum pht_gc_verdict verdict;
 
-            if (expired_flow)
+            spin_lock(&flow->lock);
+            verdict = pht_flow_gc_classify_locked(flow, now);
+            if (verdict == PHT_GC_LIVENESS_FAILED && flow->state == PHT_FLOW_STATE_ESTABLISHED) {
+                flow->finalize_send_rst = true;
+                pht_stats_inc(PHT_STAT_ESTABLISHED_LIVENESS_TIMEOUTS);
+            }
+            if (verdict == PHT_GC_LIVENESS_FAILED || verdict == PHT_GC_IDLE_EXPIRED)
                 flow->state = PHT_FLOW_STATE_DEAD;
             spin_unlock(&flow->lock);
 
-            if (expired_flow)
-                pht_flow_untrack_half_open(flow);
-            if (established_liveness_failure)
-                pht_stats_inc(PHT_STAT_ESTABLISHED_LIVENESS_TIMEOUTS);
-
-            if (is_liveness_failure) {
-                struct sk_buff *queued_skb;
-
-                queued_skb = pht_flow_take_queued_skb(flow, NULL);
-                if (queued_skb)
-                    __skb_queue_tail(reinject_list, queued_skb);
-            }
-
-            if (send_keepalive && !expired_flow && !is_liveness_failure) {
+            switch (verdict) {
+            case PHT_GC_KEEP:
+                continue;
+            case PHT_GC_PROBE:
                 pht_flow_get(flow);
                 list_add_tail(&flow->keepalive_node, keepalives);
+                continue;
+            case PHT_GC_LIVENESS_FAILED: {
+                /* Handshake completion publishes ESTABLISHED before it flushes
+                 * the queue, so any live state can still hold a datagram here.
+                 */
+                struct sk_buff *queued_skb = pht_flow_take_queued_skb(flow, NULL);
+
+                if (queued_skb)
+                    __skb_queue_tail(reinject_list, queued_skb);
+                break;
+            }
+            case PHT_GC_IDLE_EXPIRED:
+                break;
             }
 
-            if (!expired_flow)
-                continue;
-
+            pht_flow_untrack_half_open(flow);
             hlist_del_init(&flow->hnode);
             pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
             list_add_tail(&flow->gc_node, expired);
@@ -645,13 +650,29 @@ static void pht_flow_emit_keepalives(struct pht_flow_table *table, struct list_h
     }
 }
 
+/* Send rescued datagrams through LOCAL_OUT again, as if just sent locally. */
+static void pht_flow_gc_reinject(struct net *net, struct sk_buff_head *reinject_list) {
+    struct sk_buff *skb;
+
+    while ((skb = __skb_dequeue(reinject_list)) != NULL) {
+        if (skb->protocol == htons(ETH_P_IP)) {
+            ip_local_out(net, NULL, skb);
+#if IS_ENABLED(CONFIG_IPV6)
+        } else if (skb->protocol == htons(ETH_P_IPV6)) {
+            ip6_local_out(net, NULL, skb);
+#endif
+        } else {
+            kfree_skb(skb);
+        }
+    }
+}
+
 static void pht_flow_gc_worker(struct work_struct *work) {
     struct pht_flow_table *table =
         container_of(to_delayed_work(work), struct pht_flow_table, gc_work);
     LIST_HEAD(expired);
     LIST_HEAD(keepalives);
     struct sk_buff_head reinject_list;
-    struct sk_buff *skb;
     struct pht_flow *flow;
     struct pht_flow *tmp;
 
@@ -660,32 +681,14 @@ static void pht_flow_gc_worker(struct work_struct *work) {
     pht_flow_gc_detach_expired(table, &expired, &keepalives, &reinject_list);
     pht_flow_emit_keepalives(table, &keepalives);
     list_for_each_entry_safe(flow, tmp, &expired, gc_node) {
-        bool send_liveness_rst;
-
         list_del_init(&flow->gc_node);
-        spin_lock_bh(&flow->lock);
-        send_liveness_rst = flow->liveness_failed;
-        flow->finalize_send_rst |= send_liveness_rst;
-        spin_unlock_bh(&flow->lock);
         pht_flow_finalize_one(flow);
     }
-
-    while ((skb = __skb_dequeue(&reinject_list)) != NULL) {
-        if (!table->net) {
-            kfree_skb(skb);
-            continue;
-        }
-
-        if (skb->protocol == htons(ETH_P_IP)) {
-            ip_local_out(table->net, NULL, skb);
-#if IS_ENABLED(CONFIG_IPV6)
-        } else if (skb->protocol == htons(ETH_P_IPV6)) {
-            ip6_local_out(table->net, NULL, skb);
-#endif
-        } else {
-            kfree_skb(skb);
-        }
-    }
+    /* Reinject last. The detach pass already unhashed the old flows, so
+     * LOCAL_OUT opens a fresh generation; finalization has sent any RST owed
+     * for the old one, which must not follow the new SYN onto the wire.
+     */
+    pht_flow_gc_reinject(table->net, &reinject_list);
 
     schedule_delayed_work(&table->gc_work, table->gc_interval_jiffies);
 }

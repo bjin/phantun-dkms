@@ -213,13 +213,10 @@ struct pht_flow {
     bool replacement_protect_active;
     /* Protected by table->half_open_lock, not inferred from state or role. */
     enum pht_half_open_origin half_open_origin;
-    /* Latched post-detach action: established liveness teardown should send
-     * best-effort RST. Half-open liveness teardown keeps the existing no-RST
-     * reinitiation path.
-     */
-    bool liveness_failed;
-    /* Protected by @lock; consumed by finalize_work before dropping the
-     * table/finalizer-owned reference.
+    /* Protected by @lock. Set by teardown paths that owe the peer a best-effort
+     * RST and consumed once by finalization, before it drops the table-owned
+     * reference. Never cleared elsewhere: paths racing to unhash the same flow
+     * must not lose another path's request.
      */
     bool finalize_send_rst;
 };
