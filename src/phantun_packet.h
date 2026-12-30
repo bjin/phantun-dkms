@@ -19,18 +19,17 @@
 
 struct dst_entry;
 struct net;
+#define PHT_MAX_PACKET_LEN 1500U
 #define PHT_V4_DEFAULT_TTL 64
-#define PHT_V4_MAX_PACKET_LEN 1500U
 #define PHT_V4_MAX_TCP_PAYLOAD_LEN                                                                 \
-    (PHT_V4_MAX_PACKET_LEN - sizeof(struct iphdr) - sizeof(struct tcphdr))
+    (PHT_MAX_PACKET_LEN - sizeof(struct iphdr) - sizeof(struct tcphdr))
 #define PHT_V4_MAX_UDP_PAYLOAD_LEN                                                                 \
-    (PHT_V4_MAX_PACKET_LEN - sizeof(struct iphdr) - sizeof(struct udphdr))
+    (PHT_MAX_PACKET_LEN - sizeof(struct iphdr) - sizeof(struct udphdr))
 #define PHT_V6_DEFAULT_HOP_LIMIT 64
-#define PHT_V6_MAX_PACKET_LEN 1500U
 #define PHT_V6_MAX_TCP_PAYLOAD_LEN                                                                 \
-    (PHT_V6_MAX_PACKET_LEN - sizeof(struct ipv6hdr) - sizeof(struct tcphdr))
+    (PHT_MAX_PACKET_LEN - sizeof(struct ipv6hdr) - sizeof(struct tcphdr))
 #define PHT_V6_MAX_UDP_PAYLOAD_LEN                                                                 \
-    (PHT_V6_MAX_PACKET_LEN - sizeof(struct ipv6hdr) - sizeof(struct udphdr))
+    (PHT_MAX_PACKET_LEN - sizeof(struct ipv6hdr) - sizeof(struct udphdr))
 #define PHT_TCP_DEFAULT_WINDOW 0xffffU
 #define PHT_TCP_WINDOW_SCALE 14U
 
@@ -182,58 +181,6 @@ int pht_parse_ipv6_udp(struct sk_buff *skb, struct pht_l4_view *view);
 int pht_parse_ipv6_transport(struct sk_buff *skb, struct pht_l4_view *view);
 int pht_validate_ipv6_tcp_checksums(const struct sk_buff *skb, const struct pht_l4_view *view);
 
-void pht_ipv4_complete(struct iphdr *iph, u16 total_len, u8 protocol, __be32 saddr, __be32 daddr);
-/* UDP completion adds the header and pseudo-header to a checksum of the
- * already-written payload, relative to the start of that payload.
- */
-void pht_udp_v4_complete(struct iphdr *iph, struct udphdr *uh, u16 udp_len, __wsum payload_csum);
-void pht_ipv6_complete(struct ipv6hdr *ip6h, u16 payload_len, u8 nexthdr,
-                       const struct in6_addr *saddr, const struct in6_addr *daddr);
-void pht_udp_v6_complete(struct ipv6hdr *ip6h, struct udphdr *uh, u16 udp_len, __wsum payload_csum);
-
-struct sk_buff *pht_build_fake_tcp_v4(const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                      u8 flags, const void *payload, size_t payload_len);
-/* The payload region is uninitialized; caller must write exactly payload_len
- * bytes before checksum completion and transmit/reinject.
- */
-struct sk_buff *pht_build_fake_tcp_v4_uninit(const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                             u8 flags, size_t payload_len, void **payload_ptr);
-/* The payload region is uninitialized; caller must write exactly payload_len
- * bytes before checksum completion and transmit/reinject.
- */
-struct sk_buff *pht_build_udp_v4_uninit(const struct pht_endpoint_pair *ep, size_t payload_len,
-                                        void **payload_ptr);
-
-int pht_tx_fake_tcp_v4(struct net *net, struct sk_buff *skb, const struct pht_endpoint_pair *ep,
-                       const struct pht_tx_meta *meta, int *out_ifindex);
-int pht_emit_fake_tcp_v4(struct net *net, const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                         u8 flags, const void *payload, size_t payload_len,
-                         const struct pht_tx_meta *meta, int *out_ifindex);
-int pht_reinject_udp_v4(struct sk_buff *skb, struct net_device *dev, u32 reinject_mark);
-int pht_reinject_udp_payload_from_skb_v4(struct net_device *dev, const struct pht_endpoint_pair *ep,
-                                         const struct sk_buff *src, unsigned int payload_offset,
-                                         size_t payload_len, u32 reinject_mark);
-struct sk_buff *pht_build_fake_tcp_v6(const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                      u8 flags, const void *payload, size_t payload_len);
-/* The payload region is uninitialized; caller must write exactly payload_len
- * bytes before checksum completion and transmit/reinject.
- */
-struct sk_buff *pht_build_fake_tcp_v6_uninit(const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                             u8 flags, size_t payload_len, void **payload_ptr);
-/* The payload region is uninitialized; caller must write exactly payload_len
- * bytes before checksum completion and transmit/reinject.
- */
-struct sk_buff *pht_build_udp_v6_uninit(const struct pht_endpoint_pair *ep, size_t payload_len,
-                                        void **payload_ptr);
-int pht_tx_fake_tcp_v6(struct net *net, struct sk_buff *skb, const struct pht_endpoint_pair *ep,
-                       const struct pht_tx_meta *meta, int *out_ifindex);
-int pht_emit_fake_tcp_v6(struct net *net, const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                         u8 flags, const void *payload, size_t payload_len,
-                         const struct pht_tx_meta *meta, int *out_ifindex);
-int pht_reinject_udp_v6(struct sk_buff *skb, struct net_device *dev, u32 reinject_mark);
-int pht_reinject_udp_payload_from_skb_v6(struct net_device *dev, const struct pht_endpoint_pair *ep,
-                                         const struct sk_buff *src, unsigned int payload_offset,
-                                         size_t payload_len, u32 reinject_mark);
 int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
                       u8 flags, const void *payload, size_t payload_len,
                       const struct pht_tx_meta *meta, int *out_ifindex);
