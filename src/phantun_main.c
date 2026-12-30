@@ -148,45 +148,40 @@ static bool phantun_remote_peer_allowed(const struct pht_addr *addr, __be16 port
     return false;
 }
 
-static bool phantun_selectors_allow(__be16 local_port, const struct pht_addr *remote_addr,
-                                    __be16 remote_port) {
-    return phantun_local_port_allowed(local_port) &&
-           phantun_remote_peer_allowed(remote_addr, remote_port);
+static bool phantun_selectors_allow(const struct pht_endpoint_pair *ep) {
+    return phantun_local_port_allowed(ep->local_port) &&
+           phantun_remote_peer_allowed(&ep->remote_addr, ep->remote_port);
 }
 
-static void phantun_fill_udp_endpoint_pair(const struct pht_l4_view *view,
-                                           struct pht_endpoint_pair *ep) {
-    memset(ep, 0, sizeof(*ep));
-    ep->local_port = view->udp->source;
-    ep->remote_port = view->udp->dest;
-    if (view->family == AF_INET) {
-        ep->local_addr.family = AF_INET;
-        ep->local_addr.v4 = view->iph->saddr;
-        ep->remote_addr.family = AF_INET;
-        ep->remote_addr.v4 = view->iph->daddr;
+/* An @inbound packet travels from the remote to the local endpoint. The scope
+ * depends on the device, so it is left at zero for the caller to fill.
+ */
+static void phantun_view_endpoints(const struct pht_l4_view *view, bool inbound,
+                                   struct pht_endpoint_pair *ep) {
+    struct pht_addr *src = inbound ? &ep->remote_addr : &ep->local_addr;
+    struct pht_addr *dst = inbound ? &ep->local_addr : &ep->remote_addr;
+    __be16 sport;
+    __be16 dport;
+
+    if (view->protocol == IPPROTO_TCP) {
+        sport = view->tcp->source;
+        dport = view->tcp->dest;
     } else {
-        ep->local_addr.family = AF_INET6;
-        ep->local_addr.v6 = view->ip6h->saddr;
-        ep->remote_addr.family = AF_INET6;
-        ep->remote_addr.v6 = view->ip6h->daddr;
+        sport = view->udp->source;
+        dport = view->udp->dest;
     }
-}
 
-static void phantun_fill_tcp_endpoint_pair(const struct pht_l4_view *view,
-                                           struct pht_endpoint_pair *ep) {
     memset(ep, 0, sizeof(*ep));
-    ep->local_port = view->tcp->dest;
-    ep->remote_port = view->tcp->source;
+    ep->local_port = inbound ? dport : sport;
+    ep->remote_port = inbound ? sport : dport;
+    src->family = view->family;
+    dst->family = view->family;
     if (view->family == AF_INET) {
-        ep->local_addr.family = AF_INET;
-        ep->local_addr.v4 = view->iph->daddr;
-        ep->remote_addr.family = AF_INET;
-        ep->remote_addr.v4 = view->iph->saddr;
+        src->v4 = view->iph->saddr;
+        dst->v4 = view->iph->daddr;
     } else {
-        ep->local_addr.family = AF_INET6;
-        ep->local_addr.v6 = view->ip6h->daddr;
-        ep->remote_addr.family = AF_INET6;
-        ep->remote_addr.v6 = view->ip6h->saddr;
+        src->v6 = view->ip6h->saddr;
+        dst->v6 = view->ip6h->daddr;
     }
 }
 
@@ -257,12 +252,6 @@ static bool phantun_endpoint_uses_unsupported_addr(const struct pht_endpoint_pai
                   phantun_addr_unsupported_for_endpoint(&ep->remote_addr));
 }
 
-static bool phantun_addr_pair_uses_unsupported_addr(const struct pht_addr *local_addr,
-                                                    const struct pht_addr *remote_addr) {
-    return phantun_addr_unsupported_for_endpoint(local_addr) ||
-           phantun_addr_unsupported_for_endpoint(remote_addr);
-}
-
 static bool phantun_family_enabled(u8 family) {
     if (family == AF_INET)
         return !!(phantun_cfg.enabled_families & PHT_FAMILY_IPV4);
@@ -292,30 +281,6 @@ static int phantun_validate_tcp_checksums(const struct sk_buff *skb,
     if (view->family == AF_INET6)
         return pht_validate_ipv6_tcp_checksums(skb, view);
     return -EINVAL;
-}
-
-static void phantun_view_remote_addr(const struct pht_l4_view *view, bool tcp,
-                                     struct pht_addr *addr) {
-    memset(addr, 0, sizeof(*addr));
-    if (view->family == AF_INET) {
-        addr->family = AF_INET;
-        addr->v4 = tcp ? view->iph->saddr : view->iph->daddr;
-    } else {
-        addr->family = AF_INET6;
-        addr->v6 = tcp ? view->ip6h->saddr : view->ip6h->daddr;
-    }
-}
-
-static void phantun_view_local_addr(const struct pht_l4_view *view, bool tcp,
-                                    struct pht_addr *addr) {
-    memset(addr, 0, sizeof(*addr));
-    if (view->family == AF_INET) {
-        addr->family = AF_INET;
-        addr->v4 = tcp ? view->iph->daddr : view->iph->saddr;
-    } else {
-        addr->family = AF_INET6;
-        addr->v6 = tcp ? view->ip6h->daddr : view->ip6h->saddr;
-    }
 }
 
 static u32 phantun_random_aligned_seq(void) { return (get_random_u32() / 4095U) * 4095U; }
@@ -709,7 +674,7 @@ static enum phantun_send_result phantun_flush_queued_udp(struct pht_flow *flow) 
         return PHT_SEND_DROPPED;
     }
 
-    phantun_fill_udp_endpoint_pair(&qview, &qep);
+    phantun_view_endpoints(&qview, false, &qep);
     qep.scope_ifindex = flow->endpoints.scope_ifindex;
     result = phantun_send_established_udp(flow, &qep, &qview, queued_skb, &meta, false);
 
@@ -1150,7 +1115,6 @@ static bool phantun_outbound_destination_is_nonunicast(const struct sk_buff *skb
  */
 unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_hook_state *state) {
     struct phantun_local_out_ctx ctx;
-    struct pht_addr remote_addr;
     unsigned int verdict;
     int ret;
 
@@ -1170,18 +1134,17 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
     if (phantun_local_out_uses_loopback_dev(skb, state))
         return NF_ACCEPT;
 
-    phantun_view_remote_addr(&ctx.view, false, &remote_addr);
-    if (!phantun_selectors_allow(ctx.view.udp->source, &remote_addr, ctx.view.udp->dest))
+    phantun_view_endpoints(&ctx.view, false, &ctx.ep);
+    if (!phantun_selectors_allow(&ctx.ep))
         return NF_ACCEPT;
 
-    if (phantun_outbound_destination_is_nonunicast(skb, &remote_addr)) {
+    if (phantun_outbound_destination_is_nonunicast(skb, &ctx.ep.remote_addr)) {
         pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
         pht_pr_warn_rl("rejecting outbound UDP with non-unicast destination\n");
         return NF_DROP;
     }
 
     ctx.net = state->net;
-    phantun_fill_udp_endpoint_pair(&ctx.view, &ctx.ep);
     phantun_fill_endpoint_scope_ifindex(&ctx.ep, state->out ? state->out : skb->dev);
     phantun_tx_meta_from_view(skb, &ctx.view, true, &ctx.tx_meta);
     if (phantun_endpoint_uses_unsupported_addr(&ctx.ep)) {
@@ -1259,26 +1222,12 @@ static unsigned int phantun_pre_routing_segment_gso(void *priv, struct sk_buff *
     return NF_STOLEN;
 }
 
-/* The dispatcher has already handled the reinjection exemption and supplied
- * a validated UDP view. Only locally delivered selector-owned UDP is dropped.
+/* Drop raw UDP sent to an owned tuple. The hook has already exempted
+ * reinjected packets and checked the selectors and local delivery.
  */
 static unsigned int phantun_pre_routing_udp_drop(struct sk_buff *skb,
-                                                 const struct nf_hook_state *state,
-                                                 const struct pht_l4_view *view) {
-    struct pht_addr local_addr;
-    struct pht_addr remote_addr;
-
-    phantun_view_remote_addr(view, true, &remote_addr);
-    /* Reject unmatched traffic before the potentially expensive local FIB
-     * lookup, just as on the fake-TCP branch.
-     */
-    if (!phantun_selectors_allow(view->udp->dest, &remote_addr, view->udp->source))
-        return NF_ACCEPT;
-    phantun_view_local_addr(view, true, &local_addr);
-    if (!phantun_pre_routing_targets_local_host(state->net, &local_addr))
-        return NF_ACCEPT;
-
-    if (phantun_addr_pair_uses_unsupported_addr(&local_addr, &remote_addr)) {
+                                                 const struct pht_endpoint_pair *ep) {
+    if (phantun_endpoint_uses_unsupported_addr(ep)) {
         pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
         pht_pr_warn_rl("dropping inbound UDP with unsupported endpoint address\n");
         kfree_skb(skb);
@@ -1890,8 +1839,6 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
 unsigned int phantun_pre_routing(void *priv, struct sk_buff *skb,
                                  const struct nf_hook_state *state) {
     struct phantun_pre_routing_ctx ctx;
-    struct pht_addr local_addr;
-    struct pht_addr remote_addr;
     struct pht_flow *flow;
     unsigned int verdict;
     bool reinjected;
@@ -1930,24 +1877,23 @@ unsigned int phantun_pre_routing(void *priv, struct sk_buff *skb,
         return NF_ACCEPT;
     if (!phantun_family_enabled(ctx.view.family))
         return NF_ACCEPT;
-    if (ctx.view.protocol == IPPROTO_UDP)
-        return reinjected ? NF_ACCEPT : phantun_pre_routing_udp_drop(skb, state, &ctx.view);
+    if (reinjected && ctx.view.protocol == IPPROTO_UDP)
+        return NF_ACCEPT;
 
-    phantun_view_remote_addr(&ctx.view, true, &remote_addr);
+    phantun_view_endpoints(&ctx.view, true, &ctx.ep);
     /* Selector matching is cheap cached config; test it before local-delivery
      * checks that may require a FIB lookup.
      */
-    if (!phantun_selectors_allow(ctx.view.tcp->dest, &remote_addr, ctx.view.tcp->source))
+    if (!phantun_selectors_allow(&ctx.ep))
         return NF_ACCEPT;
-
-    phantun_view_local_addr(&ctx.view, true, &local_addr);
-    if (!phantun_pre_routing_targets_local_host(state->net, &local_addr))
+    if (!phantun_pre_routing_targets_local_host(state->net, &ctx.ep.local_addr))
         return NF_ACCEPT;
+    if (ctx.view.protocol == IPPROTO_UDP)
+        return phantun_pre_routing_udp_drop(skb, &ctx.ep);
 
     ctx.net = state->net;
     ctx.in_dev = state->in ? state->in : skb->dev;
     ctx.skb = skb;
-    phantun_fill_tcp_endpoint_pair(&ctx.view, &ctx.ep);
     phantun_fill_endpoint_scope_ifindex(&ctx.ep, ctx.in_dev);
     phantun_tx_meta_from_view(skb, &ctx.view, false, &ctx.tx_meta);
     if (phantun_endpoint_uses_unsupported_addr(&ctx.ep)) {
