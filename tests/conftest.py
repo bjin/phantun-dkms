@@ -6,9 +6,12 @@ import os
 import signal
 import shlex
 import shutil
+import sys
+import tempfile
 from pathlib import Path
 from datetime import datetime
 
+import nixos
 from helpers import require_runtime_ipv6_support
 
 
@@ -57,6 +60,7 @@ class VM:
         self.base_ssh_cmd = []
         self.temp_dir = None
         self.kernel_ver = None
+        self.guest_env = nixos.guest_env()
 
     def run(self, cmd, check=True, **kwargs):
         if isinstance(cmd, list):
@@ -64,7 +68,7 @@ class VM:
         else:
             cmd_str = cmd
 
-        ssh_cmd = self.base_ssh_cmd + [f"bash -c {shlex.quote(cmd_str)}"]
+        ssh_cmd = self.base_ssh_cmd + [f"{self.guest_env}bash -c {shlex.quote(cmd_str)}"]
         res = subprocess.run(ssh_cmd, capture_output=True, text=True, **kwargs)
         if check and res.returncode != 0:
             print(f"SSH command failed: {ssh_cmd}")
@@ -87,15 +91,21 @@ class VM:
             "--memory",
             "4G",
             "--exec",
-            f"python3 {shlex.quote(str(guest_bootstrap))} && exec sleep 3600",
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(guest_bootstrap))} && exec sleep 3600",
         ]
 
         self.ubuntu_kernel_dir = None
 
         if self.kernel_set_str == "host":
             self.kernel_ver = subprocess.run(["uname", "-r"], capture_output=True, text=True, check=True).stdout.strip()
-            # Default to host kernel by using -r without argument
-            cmd.extend(["-r"])
+            if nixos.ON_NIXOS:
+                self.temp_dir = tempfile.mkdtemp(prefix="phantun-host-kernel-")
+                vmlinuz, compiler_path = nixos.link_host_kernel(self.kernel_ver, Path(self.temp_dir))
+                self.guest_env = nixos.guest_env(*compiler_path)
+                cmd.extend(["-r", str(vmlinuz)])
+            else:
+                # Default to host kernel by using -r without argument
+                cmd.extend(["-r"])
         else:
             # Assume it is a pre-extracted ubuntu kernel
             self.kernel_ver = self.kernel_set_str
@@ -193,10 +203,13 @@ class VM:
         if not success:
             raise Exception("Timeout waiting for vng SSH to be available")
 
+        if nixos.ON_NIXOS:
+            nixos.prepare_guest(self)
+
         if self.ubuntu_kernel_dir:
             self.run(["depmod", "-a", self.kernel_ver])
 
-            gcc_target = "/usr/bin/gcc"
+            gcc_target = self.run("command -v gcc").stdout.strip()
             for v in [16, 15, 14, 13]:
                 if self.run(f"test -x /usr/bin/gcc-{v}", check=False).returncode == 0:
                     gcc_target = f"/usr/bin/gcc-{v}"
@@ -214,7 +227,7 @@ class VM:
         self.dmesg_file_path = self.session_log_dir / "dmesg.log"
         self.dmesg_file = open(self.dmesg_file_path, "w")
         self.dmesg_proc = subprocess.Popen(
-            self.base_ssh_cmd + ["dmesg", "-w"],
+            self.base_ssh_cmd + [f"{self.guest_env}dmesg -w"],
             stdout=self.dmesg_file,
             stderr=subprocess.STDOUT,
         )

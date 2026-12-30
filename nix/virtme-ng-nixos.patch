@@ -1,0 +1,79 @@
+diff --git a/virtme/guest/virtme-init b/virtme/guest/virtme-init
+index dc01ddd..23d03f4 100755
+--- a/virtme/guest/virtme-init
++++ b/virtme/guest/virtme-init
+@@ -222,8 +222,9 @@ fix_packaging_files() {
+ generate_shadow() {
+     # Populate dummy entries in /etc/shadow to allow switching to any user defined
+     # in the system
+-    # Lock the accounts by default
+-    value='!'
++    # Disable password logins by default. Without PAM, sshd would also reject
++    # public keys for accounts locked with '!'.
++    value='*'
+ 
+     (umask 0644 && touch /run/tmp/shadow)
+     if (("${virtme_empty_passwords:-0}" == 1)); then
+diff --git a/virtme/guest/virtme-sshd-script b/virtme/guest/virtme-sshd-script
+index 2ffb420..7f123cf 100755
+--- a/virtme/guest/virtme-sshd-script
++++ b/virtme/guest/virtme-sshd-script
+@@ -18,9 +18,10 @@ if [ -z "${virtme_ssh_channel}" ]; then
+     log "ssh: virtme_ssh_channel is not defined"
+     exit 1
+ fi
+-if [[ ! -f /usr/sbin/sshd ]]; then
+-    log "ssh: /usr/sbin/sshd does not exist."
+-    exit 1
++# Hosts that never enabled the OpenSSH service lack its privilege separation user.
++if ! grep -q '^sshd:' /etc/passwd; then
++    echo 'sshd:x:74:74:SSH privilege separation:/var/empty:/bin/false' >> /etc/passwd
++    echo 'sshd:x:74:' >> /etc/group
+ fi
+ 
+ rm -f /var/run/nologin
+@@ -74,7 +75,7 @@ Port 22
+ PermitRootLogin yes
+ AuthorizedKeysFile ${SSH_AUTH_KEYS}
+ PubkeyAuthentication yes
+-UsePAM yes
++UsePAM no
+ PrintMotd no
+ StrictModes no
+ ${sftp_server}
+@@ -102,12 +103,12 @@ if [[ ${virtme_ssh_channel} == "vsock" ]]; then
+     # 4294967295 == U32_MAX == -1
+     declare -r VMADDR_CID_ANY=4294967295
+     # TODO Use something like syslog or journal for the logging
+-    setsid --fork -- systemd-socket-activate --accept --listen="vsock:${VMADDR_CID_ANY}:22" --inetd -- /usr/sbin/sshd -i "${ARGS[@]}" &> /dev/null < /dev/null
++    setsid --fork -- systemd-socket-activate --accept --listen="vsock:${VMADDR_CID_ANY}:22" --inetd -- @openssh@/bin/sshd -i "${ARGS[@]}" &> /dev/null < /dev/null
+ else
+     if (("${virtme_empty_passwords:-0}" == 1)); then
+         log "Using TCP-based SSH together with empty passwords is insecure."
+         exit 1
+     fi
+ 
+-    /usr/sbin/sshd "${ARGS[@]}"
++    @openssh@/bin/sshd "${ARGS[@]}"
+ fi
+diff --git a/virtme/mkinitramfs.py b/virtme/mkinitramfs.py
+index be4fc78..ac918fa 100644
+--- a/virtme/mkinitramfs.py
++++ b/virtme/mkinitramfs.py
+@@ -119,6 +119,16 @@ if ! /bin/mount -n -t virtiofs -o {access} ROOTFS /newroot/ 2>/dev/null; then
+   fi
+ fi
+ 
++# NixOS has no /lib, and the guest cannot create one on a read-only root. Stack
++# a guest-RAM overlay on the root so /lib/modules and friends can be set up.
++if [ {access} = ro ] && ! [ -d /newroot/lib ]; then
++  log 'root has no /lib; adding a writable overlay'
++  mkdir -p /overlay
++  mount -n -t tmpfs -o mode=0755 tmpfs /overlay
++  mkdir -p /overlay/upper /overlay/work
++  mount -n -t overlay -o lowerdir=/newroot,upperdir=/overlay/upper,workdir=/overlay/work overlay /newroot
++fi
++
+ # Can we actually use /newroot/ as root? Keep procfs mounted: without it, the
+ # init program would see the host's /proc through the shared root.
+ if ! mount -t proc -o nosuid,noexec,nodev proc /newroot/proc 2>/dev/null; then

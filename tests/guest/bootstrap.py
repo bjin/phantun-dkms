@@ -3,13 +3,12 @@ import stat
 from pathlib import Path
 
 
-def repair_sshd_chroot():
+def repair_sshd_chroot(chroot):
     # virtme-ng creates Debian/Ubuntu's /run/sshd as guest root, but does not
-    # prepare Arch's pre-auth chroot, /usr/share/empty.sshd.
+    # prepare the pre-auth chroots of other distros.
     # Inherited metadata can fail OpenSSH's owner/mode checks even with
     # StrictModes disabled. Run via virtme-ng --exec, not SSH, and change
     # only the guest's COW filesystem.
-    chroot = Path("/usr/share/empty.sshd")
     if not chroot.is_dir():
         return
 
@@ -21,4 +20,5 @@ def repair_sshd_chroot():
 
 
 if __name__ == "__main__":
-    repair_sshd_chroot()
+    repair_sshd_chroot(Path("/usr/share/empty.sshd"))  # Arch
+    repair_sshd_chroot(Path("/var/empty"))  # NixOS

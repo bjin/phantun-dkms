@@ -20,6 +20,23 @@ The harness runs `tests/guest/bootstrap.py` through `vng --exec`, independently 
 
 This guest-SSH setup gap was reproduced on 2026-10-04 with upstream virtme-ng [`main` at `da73944`](https://github.com/arighi/virtme-ng/blob/da73944e81bafd74de78fe37e08ff944b53e4d4e/virtme/guest/virtme-sshd-script). Upstream could handle Arch's chroot in that script before starting `sshd`.
 
+### Running on NixOS
+
+The flake's dev shell provides everything the suite needs, including `virtme-ng` and `dkms`, which nixpkgs does not package. Run all commands through it:
+
+```bash
+nix develop -c pytest                               # host kernel
+nix develop -c python3 prepare-kernels.py v6.19.1
+nix develop -c pytest --kernel v6.19.1              # prepared Ubuntu kernel
+```
+
+NixOS has no `/lib`, `/sbin/modprobe` or FHS ELF loader, so `tests/nixos.py` fills the gaps inside the guest. The host and the prepared kernels are not modified.
+
+- **Guest tools.** The guest shares the host's Nix store. Guest commands get the dev shell's `PATH`, and `MODULE_DIR=/lib/modules` keeps `modprobe` away from a `phantun.ko` installed on the host.
+- **Host kernel.** The harness links the running kernel's image, in-tree modules and build tree into a temporary directory that `virtme-ng` can boot. The build tree and compiler come from the kernel derivation's `dev` output, which is downloaded from the binary cache if missing, never compiled. If the harness cannot find that output, e.g. for a custom kernel, set `KDIR=/path/to/kernel/build`; the module is then built with the dev shell's gcc.
+- **Prepared Ubuntu kernels.** The prebuilt kbuild tools in `linux-headers-*.deb` (`modpost`, `objtool`, ...) run through `nix-ld`, and the module is built with the dev shell's gcc. If a kernel was built with a newer gcc than `flake.lock` provides, use the host's nixpkgs: `nix develop --override-input nixpkgs nixpkgs -c pytest --kernel <ver>`.
+- **virtme-ng.** `nix/virtme-ng-nixos.patch` adds a writable guest overlay for a root without `/lib`, and makes `vng --ssh` work on hosts that do not enable the OpenSSH service.
+
 ## Preparing Kernels
 
 Before testing against a specific Ubuntu kernel version, you must prepare it on the host:
@@ -66,7 +83,7 @@ To see real-time output (including module load logs and VM setup):
 ```bash
 pytest -s
 ```
-Logs are automatically saved to `~/.cache/logs/phantun_tests/YYYYMMDD_HHMMSS/`.
+Logs are automatically saved to `$TMPDIR/phantun-test-logs/YYYYMMDD_HHMMSS/` (`/tmp` by default; `nix develop` sets its own `TMPDIR`).
 
 ## Framework Structure
 
@@ -76,7 +93,8 @@ Logs are automatically saved to `~/.cache/logs/phantun_tests/YYYYMMDD_HHMMSS/`.
   - `dmesg`: waits for new kernel log lines
   - `ipv6_runtime`: skips the test unless this module build loads with `ip_families=ipv6`; request it with `@pytest.mark.usefixtures("ipv6_runtime")`
 - `tests/helpers.py`: Shared helper API for namespaces, guest scenario execution, nft probes, module loading, and module stat reads.
-- `tests/guest/bootstrap.py`: repairs Arch's pre-auth chroot ownership and permissions inside the guest.
+- `tests/nixos.py`: NixOS host support, see [Running on NixOS](#running-on-nixos).
+- `tests/guest/bootstrap.py`: repairs ownership and permissions of the Arch and NixOS pre-auth chroots inside the guest.
 - `tests/guest/scenarios.py`: Small checked-in guest-side Python scenarios used by the tests.
 
 Test modules are grouped by the behavior under test, not by address family; IPv6 cases sit next to their IPv4 counterparts.

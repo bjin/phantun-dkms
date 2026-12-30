@@ -291,7 +291,14 @@ def require_nft_or_skip(vm):
 
 
 def kernel_has_base64_support(vm):
-    return vm.run("test -f /usr/lib/modules/$(uname -r)/build/include/linux/base64.h", check=False).returncode == 0
+    # NixOS splits its build tree; the headers are in build/source.
+    build = f"/lib/modules/{vm.kernel_ver}/build"
+    return (
+        vm.run(
+            f"test -f {build}/include/linux/base64.h || test -f {build}/source/include/linux/base64.h", check=False
+        ).returncode
+        == 0
+    )
 
 
 def read_module_stat(vm, name):
