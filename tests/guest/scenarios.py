@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import wire
+
 TIMEOUT_SEC = 5
 
 
@@ -601,19 +603,6 @@ def simultaneous_exchange(config):
         )
 
 
-def delayed_send(config):
-    import time
-
-    with _socket(config["bind_addr"], config["bind_port"]) as sock:
-        time.sleep(config.get("delay_ms", 0) / 1000.0)
-        sock.sendto(
-            config["payload"].encode(),
-            (config["target_addr"], config["target_port"]),
-        )
-
-    _emit({"sent": config["payload"]})
-
-
 def _tcp_listener(bind_addr, bind_port, backlog=1, v6only=None):
     family = socket.AF_INET6 if ":" in bind_addr else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
@@ -787,121 +776,18 @@ def tcp_timewait_client(config):
     raise TimeoutError(f"ports did not enter TIME_WAIT: {missing_ports}")
 
 
-def _checksum(data):
-    if len(data) % 2:
-        data += b"\x00"
-    words = struct.unpack(f"!{len(data) // 2}H", data)
-    total = sum(words)
-    total = (total & 0xFFFF) + (total >> 16)
-    total = (total & 0xFFFF) + (total >> 16)
-    return (~total) & 0xFFFF
-
-
-def _tcp_flags_expr(expr):
-    value = 0
-    for name in expr.split("|"):
-        flag = name.strip().lower()
-        if not flag:
-            continue
-        value |= {
-            "fin": 0x01,
-            "syn": 0x02,
-            "rst": 0x04,
-            "psh": 0x08,
-            "ack": 0x10,
-            "urg": 0x20,
-        }[flag]
-    return value
-
-
-def _build_ipv4_tcp_packet(config):
-    src_addr = config["bind_addr"]
-    dst_addr = config["target_addr"]
-    src_port = config["bind_port"]
-    dst_port = config["target_port"]
-    seq = config.get("seq", 12345)
-    ack = config.get("ack", 0)
-    payload = config.get("payload", b"")
-    if isinstance(payload, str):
-        payload = payload.encode()
-
-    flags = _tcp_flags_expr(config["flags"])
-    window = socket.htons(config.get("window", 5840))
-    doff = 5
-
-    tcp_header = struct.pack(
-        "!HHLLBBHHH",
-        src_port,
-        dst_port,
-        seq,
-        ack,
-        doff << 4,
-        flags,
-        window,
-        0,
-        0,
+def _build_tcp_packet(config):
+    return wire.build_tcp(
+        config["bind_addr"],
+        config["target_addr"],
+        config["bind_port"],
+        config["target_port"],
+        config["flags"],
+        seq=config.get("seq", 12345),
+        ack=config.get("ack", 0),
+        payload=config.get("payload", ""),
+        corrupt_tcp_checksum=config.get("corrupt_tcp_checksum", False),
     )
-    pseudo_header = struct.pack(
-        "!4s4sBBH",
-        socket.inet_aton(src_addr),
-        socket.inet_aton(dst_addr),
-        0,
-        socket.IPPROTO_TCP,
-        len(tcp_header) + len(payload),
-    )
-    tcp_check = _checksum(pseudo_header + tcp_header + payload)
-    if config.get("corrupt_tcp_checksum"):
-        tcp_check ^= 0xFFFF
-        if tcp_check == 0:
-            tcp_check = 1
-    tcp_header = struct.pack(
-        "!HHLLBBHHH",
-        src_port,
-        dst_port,
-        seq,
-        ack,
-        doff << 4,
-        flags,
-        window,
-        tcp_check,
-        0,
-    )
-
-    total_len = 20 + len(tcp_header) + len(payload)
-    ip_frag_off = config.get("ip_frag_off", 0)
-    ip_header = struct.pack(
-        "!BBHHHBBH4s4s",
-        (4 << 4) | 5,
-        0,
-        total_len,
-        config.get("ip_id", 0),
-        ip_frag_off,
-        64,
-        socket.IPPROTO_TCP,
-        0,
-        socket.inet_aton(src_addr),
-        socket.inet_aton(dst_addr),
-    )
-    ip_check = _checksum(ip_header)
-    if config.get("corrupt_ip_checksum"):
-        ip_check ^= 0xFFFF
-        if ip_check == 0:
-            ip_check = 1
-    ip_header = struct.pack(
-        "!BBHHHBBH4s4s",
-        (4 << 4) | 5,
-        0,
-        total_len,
-        config.get("ip_id", 0),
-        ip_frag_off,
-        64,
-        socket.IPPROTO_TCP,
-        ip_check,
-        socket.inet_aton(src_addr),
-        socket.inet_aton(dst_addr),
-    )
-
-    return ip_header + tcp_header + payload
 
 
 def _send_ipv4_tcp_packet(config):
@@ -909,7 +795,7 @@ def _send_ipv4_tcp_packet(config):
 
     with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW) as raw_sock:
         raw_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
-        raw_sock.sendto(_build_ipv4_tcp_packet(config), (dst_addr, 0))
+        raw_sock.sendto(_build_tcp_packet(config), (dst_addr, 0))
 
 
 def _ipv4_add_offset(addr, offset):
@@ -977,49 +863,26 @@ def churn_retired_records(config):
     src_addr = config["bind_addr"]
     src_port = config["bind_port"]
     target_base_addr = config["target_base_addr"]
-    target_ports = config.get("target_ports") or [config["target_port"]]
+    target_ports = config["target_ports"]
     count = int(config["count"])
-    device = config.get("device")
-    dst_mac = config.get("dst_mac")
-    seq_base = int(config.get("seq_base", 4095 * 1024))
+    device = config["device"]
+    seq_base = 4095 * 1024
+    src_mac = Path(f"/sys/class/net/{device}/address").read_text().strip()
+    macs = bytes.fromhex((config["dst_mac"] + src_mac).replace(":", ""))
+    eth_header = macs + struct.pack("!H", wire.ETH_P_IP)
 
-    if device and dst_mac:
-        dst_mac_bytes = bytes.fromhex(dst_mac.replace(":", ""))
-        src_mac = Path(f"/sys/class/net/{device}/address").read_text().strip()
-        src_mac_bytes = bytes.fromhex(src_mac.replace(":", ""))
-        eth_header = dst_mac_bytes + src_mac_bytes + struct.pack("!H", 0x0800)
-
-        with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as raw_sock:
-            raw_sock.bind((device, 0))
-            for offset in range(count):
-                seq = (seq_base + 4095 * offset) & 0xFFFFFFFF
-                target_addr = _ipv4_add_offset(target_base_addr, offset)
-                target_port = target_ports[offset % len(target_ports)]
-                packet = {
-                    "bind_addr": src_addr,
-                    "bind_port": src_port,
-                    "target_addr": target_addr,
-                    "target_port": target_port,
-                    "seq": seq,
-                }
-                raw_sock.send(eth_header + _build_ipv4_tcp_packet({**packet, "flags": "syn"}))
-                raw_sock.send(
-                    eth_header + _build_ipv4_tcp_packet({**packet, "seq": (seq + 1) & 0xFFFFFFFF, "flags": "rst"})
-                )
-    else:
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(wire.ETH_P_IP)) as raw_sock:
+        raw_sock.bind((device, 0))
         for offset in range(count):
-            seq = (seq_base + 4095 * offset) & 0xFFFFFFFF
-            target_addr = _ipv4_add_offset(target_base_addr, offset)
-            target_port = target_ports[offset % len(target_ports)]
+            seq = seq_base + 4095 * offset
             packet = {
                 "bind_addr": src_addr,
                 "bind_port": src_port,
-                "target_addr": target_addr,
-                "target_port": target_port,
-                "seq": seq,
+                "target_addr": _ipv4_add_offset(target_base_addr, offset),
+                "target_port": target_ports[offset % len(target_ports)],
             }
-            _send_ipv4_tcp_packet({**packet, "flags": "syn"})
-            _send_ipv4_tcp_packet({**packet, "seq": (seq + 1) & 0xFFFFFFFF, "flags": "rst"})
+            raw_sock.send(eth_header + _build_tcp_packet({**packet, "flags": "syn", "seq": seq}))
+            raw_sock.send(eth_header + _build_tcp_packet({**packet, "flags": "rst", "seq": seq + 1}))
 
     _emit({"sent": count})
 
@@ -1042,7 +905,7 @@ def send_tcp_packets(config):
             for index, packet in enumerate(packets):
                 if stop_file and Path(stop_file).exists():
                     break
-                raw_sock.sendto(_build_ipv4_tcp_packet(packet), (packet["target_addr"], 0))
+                raw_sock.sendto(_build_tcp_packet(packet), (packet["target_addr"], 0))
                 sent += 1
                 if sent == 1 and ready_file:
                     Path(ready_file).write_text("ready\n")
@@ -1064,20 +927,11 @@ def send_ipv4_udp_fragments(config):
         payload = payload.encode()
 
     udp_len = 8 + len(payload)
-    udp_header = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
-    pseudo_header = struct.pack(
-        "!4s4sBBH",
-        socket.inet_aton(src_addr),
-        socket.inet_aton(dst_addr),
-        0,
-        socket.IPPROTO_UDP,
-        udp_len,
+    pseudo_header = wire.pseudo_header(
+        wire.address_bytes(src_addr), wire.address_bytes(dst_addr), socket.IPPROTO_UDP, udp_len
     )
-    udp_check = _checksum(pseudo_header + udp_header + payload)
-    if udp_check == 0:
-        udp_check = 0xFFFF
-    udp_header = struct.pack("!HHHH", src_port, dst_port, udp_len, udp_check)
-    udp_datagram = udp_header + payload
+    udp_check = wire.checksum(pseudo_header + struct.pack("!HHHH", src_port, dst_port, udp_len, 0) + payload)
+    udp_datagram = struct.pack("!HHHH", src_port, dst_port, udp_len, udp_check or 0xFFFF) + payload
 
     first_fragment_len = config.get("first_fragment_len", 16)
     if first_fragment_len <= 0 or first_fragment_len >= len(udp_datagram):
@@ -1086,8 +940,6 @@ def send_ipv4_udp_fragments(config):
         raise ValueError("first_fragment_len must be a multiple of 8")
 
     fragments = (udp_datagram[:first_fragment_len], udp_datagram[first_fragment_len:])
-    ip_id = config.get("ip_id", 0x4242)
-    ttl = config.get("ttl", 64)
 
     with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW) as raw_sock:
         raw_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
@@ -1099,58 +951,11 @@ def send_ipv4_udp_fragments(config):
         for index, fragment in enumerate(fragments):
             more_fragments = index < len(fragments) - 1
             frag_off = (0x2000 if more_fragments else 0) | (offset // 8)
-            total_len = 20 + len(fragment)
-            ip_header = struct.pack(
-                "!BBHHHBBH4s4s",
-                (4 << 4) | 5,
-                0,
-                total_len,
-                ip_id,
-                frag_off,
-                ttl,
-                socket.IPPROTO_UDP,
-                0,
-                socket.inet_aton(src_addr),
-                socket.inet_aton(dst_addr),
-            )
-            ip_check = _checksum(ip_header)
-            ip_header = struct.pack(
-                "!BBHHHBBH4s4s",
-                (4 << 4) | 5,
-                0,
-                total_len,
-                ip_id,
-                frag_off,
-                ttl,
-                socket.IPPROTO_UDP,
-                ip_check,
-                socket.inet_aton(src_addr),
-                socket.inet_aton(dst_addr),
-            )
-            raw_sock.sendto(ip_header + fragment, (dst_addr, 0))
+            packet = wire.build_ip(src_addr, dst_addr, socket.IPPROTO_UDP, fragment, ip_id=0x4242, frag_off=frag_off)
+            raw_sock.sendto(packet, (dst_addr, 0))
             offset += len(fragment)
 
     _emit({"sent": len(fragments)})
-
-
-def _send_l2_tcp_packet_no_emit(config):
-    iface = config["device"]
-    dst_mac = bytes.fromhex(config["dst_mac"].replace(":", ""))
-    src_mac = config.get("src_mac")
-    if src_mac is None:
-        src_mac = Path(f"/sys/class/net/{iface}/address").read_text().strip()
-    src_mac = bytes.fromhex(src_mac.replace(":", ""))
-
-    eth_header = dst_mac + src_mac + struct.pack("!H", 0x0800)
-
-    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as raw_sock:
-        raw_sock.bind((iface, 0))
-        raw_sock.send(eth_header + _build_ipv4_tcp_packet(config))
-
-
-def send_l2_tcp_packet(config):
-    _send_l2_tcp_packet_no_emit(config)
-    _emit({"done": True})
 
 
 def replace_responder_generations(config):
@@ -1171,28 +976,27 @@ def replace_responder_generations(config):
                 # replacement's protection deadline never gates the flood.
                 for isn in (0, 4095 * 1024):
                     sender.sendto(
-                        _build_ipv4_tcp_packet({**peer, "flags": "syn", "seq": isn}),
+                        _build_tcp_packet({**peer, "flags": "syn", "seq": isn}),
                         (config["target_addr"], 0),
                     )
                     deadline = time.monotonic() + config.get("timeout_sec", TIMEOUT_SEC)
                     while True:
                         receiver.settimeout(max(0.001, deadline - time.monotonic()))
-                        packet, addr = receiver.recvfrom(65535)
-                        if addr[0] != config["target_addr"] or len(packet) < 40:
-                            continue
-                        tcp = packet[(packet[0] & 0x0F) * 4 :]
-                        if len(tcp) < 20:
-                            continue
-                        src, dst, seq, ack, _, flags = struct.unpack("!HHIIBB", tcp[:14])
-                        if (src, dst, flags, ack) == (config["target_port"], peer["bind_port"], 0x12, isn + 1):
+                        reply = wire.parse_tcp(receiver.recv(65535))
+                        if (
+                            reply is not None
+                            and reply.src == config["target_addr"]
+                            and (reply.sport, reply.dport) == (config["target_port"], peer["bind_port"])
+                            and (reply.flags, reply.ack) == (wire.parse_flags("syn|ack"), isn + 1)
+                        ):
                             break
                     sender.sendto(
-                        _build_ipv4_tcp_packet(
+                        _build_tcp_packet(
                             {
                                 **peer,
                                 "flags": "ack",
                                 "seq": isn + 1,
-                                "ack": (seq + 1) & 0xFFFFFFFF,
+                                "ack": reply.seq + 1,
                                 "payload": f"replacement-{index}" if isn else "",
                             }
                         ),
@@ -1223,21 +1027,18 @@ def late_collision_peer(config):
         try:
             while True:
                 raw_sock.settimeout(max(0.001, deadline - time.monotonic()))
-                packet, addr = raw_sock.recvfrom(65535)
-                if addr[0] != config["target_addr"] or len(packet) < 40:
-                    continue
-                ip_len = (packet[0] & 0x0F) * 4
-                tcp = packet[ip_len:]
-                if len(tcp) < 20:
-                    continue
-                src_port, dst_port, seq, ack, offset, flags = struct.unpack("!HHIIBB", tcp[:14])
-                if src_port != config["target_port"] or dst_port != config["bind_port"]:
+                segment = wire.parse_tcp(raw_sock.recv(65535))
+                if (
+                    segment is None
+                    or segment.src != config["target_addr"]
+                    or (segment.sport, segment.dport) != (config["target_port"], config["bind_port"])
+                ):
                     continue
                 now = time.monotonic()
-                if flags == 0x02:
+                if segment.flags == wire.parse_flags("syn"):
                     syn_packets += 1
                     if local_isn is None:
-                        local_isn = seq
+                        local_isn = segment.seq
                         first_syn_at = now
                         if local_isn == 0:
                             # No unsigned ISN can beat zero; report this rare
@@ -1245,12 +1046,12 @@ def late_collision_peer(config):
                             _emit({"local_isn": local_isn})
                             return
                         _send_ipv4_tcp_packet({**peer, "flags": "syn", "seq": 0})
-                elif flags == 0x12:
+                elif segment.flags == wire.parse_flags("syn|ack"):
                     synack_packets += 1
                     if synack_at is None:
                         synack_at = now
-                        if ack != 1:
-                            raise RuntimeError(f"unexpected collision SYNACK ACK: {ack}")
+                        if segment.ack != 1:
+                            raise RuntimeError(f"unexpected collision SYNACK ACK: {segment.ack}")
                         # The same egress netem delay applies independently to
                         # the opener and this final ACK/application datagram.
                         _send_ipv4_tcp_packet(
@@ -1258,13 +1059,13 @@ def late_collision_peer(config):
                                 **peer,
                                 "flags": "ack",
                                 "seq": 1,
-                                "ack": (seq + 1) & 0xFFFFFFFF,
+                                "ack": segment.seq + 1,
                                 "payload": config["reply"],
                             }
                         )
-                elif flags & 0x04:
+                elif segment.flags & wire.TCP_FLAGS["rst"]:
                     raise RuntimeError("role handoff expired before queued UDP arrived")
-                elif synack_at is not None and len(tcp) > (offset >> 4) * 4:
+                elif synack_at is not None and segment.payload:
                     _emit(
                         {
                             "local_isn": local_isn,
@@ -1272,7 +1073,7 @@ def late_collision_peer(config):
                             "synack_packets": synack_packets,
                             "synack_after_sec": synack_at - first_syn_at,
                             "queued_after_sec": now - first_syn_at,
-                            "payload": tcp[(offset >> 4) * 4 :].decode(),
+                            "payload": segment.payload.decode(),
                         }
                     )
                     return
@@ -1281,134 +1082,37 @@ def late_collision_peer(config):
 
 
 def capture_tcp_packet(config):
-    src_addr = config["bind_addr"]
-    dst_addr = config["target_addr"]
-    src_port = config["bind_port"]
-    dst_port = config["target_port"]
-    expected_payload = config.get("payload")
-    expected_flags = _tcp_flags_expr(config["flags"]) if "flags" in config else None
-    expected_ack = config.get("ack")
+    endpoints = (config["bind_addr"], config["bind_port"], config["target_addr"], config["target_port"])
+    expected = {}
+    if "flags" in config:
+        expected["flags"] = wire.parse_flags(config["flags"])
+    if "ack" in config:
+        expected["ack"] = config["ack"]
+    if "payload" in config:
+        expected["payload"] = config["payload"].encode()
     ready_file = config.get("ready_file")
-    eth_type = 0x86DD if ":" in src_addr else 0x0800
-    if isinstance(expected_payload, str):
-        expected_payload = expected_payload.encode()
 
     # ETH_P_ALL taps sender output too, before a peer's netdev ingress drop.
+    eth_type = wire.ETH_P_IPV6 if wire.is_ipv6(config["bind_addr"]) else wire.ETH_P_IP
     protocol = 0x0003 if config.get("include_outgoing") else eth_type
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(protocol)) as raw_sock:
         raw_sock.settimeout(config.get("timeout_sec", TIMEOUT_SEC))
         if ready_file:
             Path(ready_file).write_text("ready\n")
-
         try:
             while True:
-                frame, _ = raw_sock.recvfrom(65535)
-                if len(frame) < 14 + 20:
+                segment = wire.parse_tcp(raw_sock.recv(65535)[14:])
+                if segment is None or (segment.src, segment.sport, segment.dst, segment.dport) != endpoints:
                     continue
-                if struct.unpack("!H", frame[12:14])[0] != eth_type:
+                if any(getattr(segment, name) != value for name, value in expected.items()):
                     continue
-
-                ip_offset = 14
-                if eth_type == 0x0800:
-                    version_ihl = frame[ip_offset]
-                    if version_ihl >> 4 != 4:
-                        continue
-                    ihl = (version_ihl & 0x0F) * 4
-                    if frame[ip_offset + 9] != socket.IPPROTO_TCP:
-                        continue
-                    total_len = struct.unpack("!H", frame[ip_offset + 2 : ip_offset + 4])[0]
-                    if len(frame) < ip_offset + total_len:
-                        continue
-
-                    src_bytes = frame[ip_offset + 12 : ip_offset + 16]
-                    dst_bytes = frame[ip_offset + 16 : ip_offset + 20]
-                    packet_src_addr = socket.inet_ntoa(src_bytes)
-                    packet_dst_addr = socket.inet_ntoa(dst_bytes)
-                    tcp_offset = ip_offset + ihl
-                    tcp_len = total_len - ihl
-                    pseudo = struct.pack(
-                        "!4s4sBBH",
-                        src_bytes,
-                        dst_bytes,
-                        0,
-                        socket.IPPROTO_TCP,
-                        tcp_len,
-                    )
-                else:
-                    if len(frame) < 14 + 40 + 20:
-                        continue
-                    if frame[ip_offset] >> 4 != 6:
-                        continue
-                    if frame[ip_offset + 6] != socket.IPPROTO_TCP:
-                        continue
-                    payload_len = struct.unpack("!H", frame[ip_offset + 4 : ip_offset + 6])[0]
-                    total_len = 40 + payload_len
-                    if len(frame) < ip_offset + total_len:
-                        continue
-
-                    src_bytes = frame[ip_offset + 8 : ip_offset + 24]
-                    dst_bytes = frame[ip_offset + 24 : ip_offset + 40]
-                    packet_src_addr = socket.inet_ntop(socket.AF_INET6, src_bytes)
-                    packet_dst_addr = socket.inet_ntop(socket.AF_INET6, dst_bytes)
-                    tcp_offset = ip_offset + 40
-                    tcp_len = payload_len
-                    pseudo = struct.pack(
-                        "!16s16sI3xB",
-                        src_bytes,
-                        dst_bytes,
-                        tcp_len,
-                        socket.IPPROTO_TCP,
-                    )
-
-                if packet_src_addr != src_addr or packet_dst_addr != dst_addr:
-                    continue
-
-                tcp_header = frame[tcp_offset : tcp_offset + 20]
-                if len(tcp_header) < 20 or tcp_len < 20:
-                    continue
-
-                (
-                    packet_src_port,
-                    packet_dst_port,
-                    seq,
-                    ack,
-                    data_offset,
-                    flags,
-                    _,
-                    tcp_check,
-                    _,
-                ) = struct.unpack("!HHLLBBHHH", tcp_header)
-                if packet_src_port != src_port or packet_dst_port != dst_port:
-                    continue
-                if expected_flags is not None and flags != expected_flags:
-                    continue
-                if expected_ack is not None and ack != expected_ack:
-                    continue
-
-                tcp_header_len = (data_offset >> 4) * 4
-                if tcp_header_len < 20 or tcp_len < tcp_header_len:
-                    continue
-                payload_start = tcp_offset + tcp_header_len
-                payload_end = ip_offset + total_len
-                payload = frame[payload_start:payload_end]
-                if expected_payload is not None and payload != expected_payload:
-                    continue
-
-                tcp_segment = frame[tcp_offset:payload_end]
-                if _checksum(pseudo + tcp_segment) == 0:
-                    csum_state = "valid"
-                elif tcp_check == ((~_checksum(pseudo)) & 0xFFFF):
-                    csum_state = "partial_seed"
-                else:
-                    csum_state = "invalid"
-
                 _emit(
                     {
-                        "seq": seq,
-                        "ack": ack,
-                        "flags": flags,
-                        "payload": payload.decode(errors="ignore"),
-                        "csum_state": csum_state,
+                        "seq": segment.seq,
+                        "ack": segment.ack,
+                        "flags": segment.flags,
+                        "payload": segment.payload.decode(errors="ignore"),
+                        "csum_state": segment.checksum,
                     }
                 )
                 return
@@ -1456,14 +1160,11 @@ def capture_udp_packets(config):
                 if udp_len < 8 or udp_len > len(segment):
                     continue
                 segment = segment[:udp_len]
-                if family == socket.AF_INET:
-                    pseudo = struct.pack("!4s4sBBH", src_bytes, dst_bytes, 0, socket.IPPROTO_UDP, udp_len)
-                else:
-                    pseudo = struct.pack("!16s16sI3xB", src_bytes, dst_bytes, udp_len, socket.IPPROTO_UDP)
+                pseudo = wire.pseudo_header(src_bytes, dst_bytes, socket.IPPROTO_UDP, udp_len)
                 packets.append(
                     {
                         "payload": segment[8:].decode(),
-                        "checksum_valid": udp_check != 0 and _checksum(pseudo + segment) == 0,
+                        "checksum_valid": udp_check != 0 and wire.checksum(pseudo + segment) == 0,
                     }
                 )
         finally:
@@ -1481,7 +1182,6 @@ SCENARIOS = {
     "recv_many": recv_many,
     "send_many": send_many,
     "send_ipv6_udp_options": send_ipv6_udp_options,
-    "delayed_send": delayed_send,
     "simultaneous_exchange": simultaneous_exchange,
     "hold_tcp_listener": hold_tcp_listener,
     "tcp_bind_listen": tcp_bind_listen,
@@ -1492,7 +1192,6 @@ SCENARIOS = {
     "configure_ipv4_aliases": configure_ipv4_aliases,
     "churn_retired_records": churn_retired_records,
     "send_ipv4_udp_fragments": send_ipv4_udp_fragments,
-    "send_l2_tcp_packet": send_l2_tcp_packet,
     "capture_tcp_packet": capture_tcp_packet,
     "late_collision_peer": late_collision_peer,
     "replace_responder_generations": replace_responder_generations,
