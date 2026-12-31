@@ -82,7 +82,7 @@ Emulating two machines and a network in one VM invites results that no real netw
 - All tunnels are measured with one flow, or two for UDP. The number of cores used per flow differs between tunnels, but scaling to many flows is not covered.
 - Results are only valid without overload. The queue that stands in for the network card's receive ring is also used for UDP that phantun-dkms has decoded. If more arrives than the receiver can handle, it therefore drops packets that it has already processed. A real card would drop them earlier.
 - Without a tunnel and with Mimic, the sender limits the UDP rate: `iperf3` cannot send fast enough to cause losses.
-- `iperf3 -u` sends in one direction only. In that case phantun-dkms acknowledges nearly every packet, which costs it more than WireGuard traffic does, where the other direction carries the acknowledgements.
+- `iperf3 -u` sends in one direction only. In that case phantun-dkms acknowledges every packet or batch that GRO merged, which costs it more than WireGuard traffic does, where the other direction carries the acknowledgements.
 
 ## Working on the hot path
 
@@ -102,7 +102,7 @@ This example is a test of the benchmark itself: the worktree wastes 100 ns on ev
 
 - **Cycles per packet** are the kernel's, on the CPUs that run the module. The difference to "no module" is what the module costs, including the kernel functions it calls. In the example, the base spends about 5500 cycles on sending a packet and 6100 on receiving one.
 - **WireGuard** rows are the ones to optimize for. Their send cost is measured on the vCPU of WireGuard's transmit worker, their receive cost on the one that takes packets from the wire.
-- **One-way UDP** rows include the module's acknowledgements of every packet. They react to how packets happen to be batched: in the example they improve, because the slower receiver handles more packets at once. Do not judge a change by them alone.
+- **One-way UDP** rows include the module's acknowledgements of every packet or GRO batch. They react to how packets happen to be batched: in the example they improve, because the slower receiver handles more packets at once. Do not judge a change by them alone.
 - **Throughput** is limited by the receiving CPU. A cheaper send path shows in its cycles, but hardly in the throughput.
 
 Measurements of both builds alternate, and the table is updated after each pair, so an obvious result does not have to be waited for: stop with Ctrl-C at any time. By default, the run ends when the changes with WireGuard are known to ±2%, after 3 to 5 pairs. For smaller improvements, use `--precision 1`, which may also need a higher `--max-pairs`. A change "within noise" is not proven to be zero, and with five rows, one that is barely outside its margin can still be chance.

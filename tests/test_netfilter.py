@@ -372,15 +372,15 @@ def test_fake_tcp_through_bridge_netfilter(bridged_link, vm):
     batch = ["payload-1", "payload-2", "3"]
     peer.send_batch(*batch)
     app.expect(*batch)
-    assert device.packets(vm, "udp") == 1 + len(batch)
+    assert device.packets(vm, "udp") == 2
     assert_module_stats(vm, udp_packets_dropped=0, rst_sent=0)
 
 
 def test_reinjection_pressure_drops_datagrams_but_keeps_flow(bridged_link, vm):
-    count, backlog = 60, 20
+    count, backlog = 80, 20
     app, peer = bridged_link
-    # The module splits the batch in one softirq. Nothing drains the CPU's backlog
-    # meanwhile, so the datagrams that it reinjects, and their ACKs, overflow it.
+    # The batch is too long to stay whole, so the module splits it. Nothing drains the
+    # CPU's backlog meanwhile, and the datagrams that it reinjects overflow it.
     default_backlog = vm.run("sysctl -n net.core.netdev_max_backlog").stdout.strip()
     vm.run(f"sysctl -qw net.core.netdev_max_backlog={backlog}")
     try:

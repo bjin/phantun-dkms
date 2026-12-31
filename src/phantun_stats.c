@@ -67,6 +67,13 @@ void pht_stats_inc(enum pht_stat_id id) {
     this_cpu_inc(pht_stats[id]);
 }
 
+void pht_stats_add(enum pht_stat_id id, unsigned int count) {
+    if (id >= PHT_STAT_COUNT)
+        return;
+
+    this_cpu_add(pht_stats[id], count);
+}
+
 void pht_stats_dec(enum pht_stat_id id) {
     if (id >= PHT_STAT_COUNT)
         return;

@@ -24,6 +24,8 @@ from helpers import (
     ensure_netns_topology,
     load_managed_module,
     make_netns_output_probe,
+    make_nft_probe,
+    match_tuple,
     parse_guest_json,
     probe_comment,
     read_module_stats,
@@ -374,17 +376,55 @@ def test_gaps_reordering_and_duplicates_do_not_block_delivery(family_link, vm):
     assert_module_stats(vm, flows_created=1, flows_current=1, udp_packets_dropped=0, rst_sent=0)
 
 
-def test_received_batch_keeps_datagram_boundaries(family_link, vm):
+def test_received_batch_is_delivered_and_acknowledged_as_one(family_link, vm):
     app, peer = family_link()
     peer.open(4095)
+    udp = match_tuple("udp", peer.local.addr, peer.local.port, peer.module.addr, peer.module.port)
+    hooks = make_nft_probe(vm, NS_A, "input", [("udp", udp, "accept")])
     batch = [bytes([65 + index]) * 1201 for index in range(9)] + [b"last"]
     peer.send_batch(*batch)
     app.expect(*batch)
-    peer.drop_pure_acks()
+    peer.expect("ack", ack=peer.seq)
+    peer.expect_silence()
+    assert hooks.packets(vm, "udp") == 1
 
     app.send("reply")
     peer.expect("ack", "reply", ack=peer.seq)
     assert_module_stats(vm, udp_packets_dropped=0, rst_sent=0, flows_created=1)
+
+
+def test_late_batch_is_delivered_without_rewinding_the_ack(raw_link):
+    app, peer = raw_link()
+    peer.open(4095)
+    start = peer.seq
+    late, current = ("late 001", "late 002"), ("current1", "current2")
+    peer.seq = start + 16
+    peer.send_batch(*current)
+    app.expect(*current)
+    end = peer.seq
+    peer.expect("ack", ack=end)
+
+    peer.seq = start
+    peer.send_batch(*late)
+    app.expect(*late)
+    for _ in late:
+        peer.expect("ack", ack=end)
+    peer.expect_silence()
+
+
+def test_udp_gro_sockets_read_batches_of_at_most_64_datagrams(family_link, vm):
+    """Applications size their buffers for the kernel's limit, which TCP GRO does not have."""
+    app, peer = family_link()
+    app.close()
+    app = UdpSocket(vm, peer.module, peer.local, gro=True)
+    peer.open(4095)
+    batch = [f"datagram-{index:03}" for index in range(64)] + ["short"]
+    peer.send_batch(*batch[:63], "short")
+    app.expect_merged(len(batch[0]), *batch[:63], "short")
+    peer.send_batch(*batch)
+    for payload in batch:
+        app.expect_merged(0, payload)
+    assert_module_stats(vm, udp_packets_dropped=0, rst_sent=0)
 
 
 def test_batch_that_completes_the_handshake_delivers_everything(raw_link, vm):

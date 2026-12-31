@@ -237,3 +237,20 @@ def test_duplicate_final_ack_during_responder_completion_is_single_winner(raw_li
     peer.send_data("application")
     app.expect("application")
     app.expect_nothing()
+
+
+def test_only_the_hint_is_hidden_from_a_received_batch(raw_link, vm):
+    app, peer = raw_link(handshake_request=REQ)
+    peer.open(PEER_ISN)
+    # A lost hint: its slot stays pending, but lies outside of this batch.
+    peer.seq = SLOT + len("the hint")
+    peer.send_batch("payload-1", "payload-2")
+    app.expect("payload-1", "payload-2")
+    assert_module_stats(vm, shaping_payloads_dropped=0)
+
+    peer.seq = SLOT
+    peer.send_batch("the hint", "repeated")
+    app.expect("repeated")
+    peer.barrier()
+    app.expect_nothing()
+    assert_module_stats(vm, shaping_payloads_dropped=1, udp_packets_dropped=0, rst_sent=0)

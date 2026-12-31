@@ -34,7 +34,7 @@ def show(payloads):
 class UdpSocket:
     """Application socket at one endpoint, talking to a fixed remote endpoint.
 
-    Options are passed to the agent: device, mark, tos, header_options.
+    Options are passed to the agent: device, mark, tos, header_options, gro.
     """
 
     def __init__(self, vm, local, remote, **options):
@@ -60,6 +60,11 @@ class UdpSocket:
         peers = {(addr, port) for _, addr, port in received}
         if peers - {(self.remote.addr, self.remote.port)}:
             pytest.fail(f"UDP application expected datagrams from {self.remote}, got {peers}")
+
+    def expect_merged(self, size, *payloads, timeout=10):
+        """A UDP_GRO socket (gro=True) must read exactly these datagrams at once, and their common size."""
+        received = self.agent.call("udp_recv_gro", id=self.id, timeout=timeout)
+        assert received == [b"".join(map(as_bytes, payloads)).decode("latin-1"), size]
 
     def expect_nothing(self):
         """Nothing is queued now. Call RawPeer.barrier() first if the peer sent something."""

@@ -81,7 +81,7 @@ def measure(lab, start_tunnel):
     """
     lab.build()
     start_tunnel(lab)
-    # The module acknowledges every packet of a peer that never gets an answer,
+    # The module acknowledges every batch from a peer that never gets an answer,
     # so this is also the cost of sending and receiving those acknowledgements.
     one_way = lab.udp(NS_ADDR_B, SAMPLE_SEC, cycles_event=KERNEL_CYCLES)
     lab.add_wireguard(NS_ADDR_B)

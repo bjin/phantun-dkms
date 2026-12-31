@@ -227,3 +227,12 @@ def test_inbound_payload_cap(family_link, vm, state):
     peer.expect_silence()
     app.expect_nothing()
     assert_module_stats(vm, oversized_payloads_dropped=1, tcp_protocol_rejected=1, flows_current=0)
+
+    # GRO does not hide the size. The first segment ends the flow, so the second is refused as unknown.
+    connect(PEER_ISN * 3)
+    peer.send_batch("X" * (cap + 1), "short")
+    peer.expect("rst|ack")
+    peer.expect("rst|ack")
+    peer.expect_silence()
+    app.expect_nothing()
+    assert_module_stats(vm, oversized_payloads_dropped=2, tcp_unknown_tuple_rejected=1, flows_current=0)

@@ -500,6 +500,10 @@ and all later hooks see only the datagram. Behind `br_netfilter`, IPsec transpor
 mode or SRv6, the datagram is received a second time from the device and visible
 everywhere.
 
+If the network card or GRO has merged fake-TCP segments, the datagrams stay merged
+like those of UDP GRO: firewall rules count them as one packet, raw sockets read
+them at once, and UDP sockets get them one by one unless they enable `UDP_GRO`.
+
 On that second pass, decapsulated UDP temporarily uses one random
 per-network-namespace `skb->mark` value with its high bit set. Phantun clears any
 exact matching ingress mark before loopback or protocol dispatch, including on
@@ -576,7 +580,7 @@ can increment both an aggregate and a more specific reason counter:
 | `shaping_payloads_dropped` | Candidates hidden from UDP by the one-shot reserved shaping slot, at most one per direction and flow generation; not a general duplicate-control counter. |
 | **RST and UDP packet accounting** | |
 | `rst_sent` | Fake-TCP RST packets successfully sent. A RST is often a reaction to a rejection or teardown; use the rejection/drop counters to tell why it was sent. |
-| `idle_acks_suppressed` | Immediate pure ACKs skipped for inbound established payloads because the flow recently sent local UDP payload within the short idle-ACK suppression window. |
+| `idle_acks_suppressed` | Immediate pure ACKs skipped for inbound established packets or GRO batches because the flow recently sent local UDP payload within the short idle-ACK suppression window. |
 | `route_cache_hits` | Established fake-TCP payload sends that reused the per-flow dst cache after `dst_check()` accepted it. |
 | `route_cache_misses` | Established fake-TCP payload sends that needed a fresh route lookup because no matching valid cached dst was available. |
 | `udp_packets_queued` | Selected outbound UDP packets accepted into a flow's one-skb queue. Queue-full drops are counted separately. |

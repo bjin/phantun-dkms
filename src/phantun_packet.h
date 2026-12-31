@@ -31,6 +31,10 @@ struct nf_hook_state;
     (PHT_MAX_PACKET_LEN - sizeof(struct ipv6hdr) - sizeof(struct tcphdr))
 #define PHT_V6_MAX_UDP_PAYLOAD_LEN                                                                 \
     (PHT_MAX_PACKET_LEN - sizeof(struct ipv6hdr) - sizeof(struct udphdr))
+/* As in the kernel's UDP GRO. TCP GRO merges more small segments than that, but
+ * applications that enable UDP_GRO rely on this limit; wireguard-go fails.
+ */
+#define PHT_MAX_UDP_GRO_SEGS 64U
 #define PHT_TCP_DEFAULT_WINDOW 0xffffU
 #define PHT_TCP_WINDOW_SCALE 14U
 
@@ -187,6 +191,7 @@ int pht_validate_ipv6_tcp_checksums(const struct sk_buff *skb, const struct pht_
 int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
                       u8 flags, const void *payload, size_t payload_len,
                       const struct pht_tx_meta *meta, int *out_ifindex);
+bool pht_batch_can_become_udp(const struct sk_buff *skb, const struct pht_l4_view *view);
 int pht_deliver_fake_tcp_payload(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
                                  const struct pht_l4_view *view, const struct nf_hook_state *state,
                                  u32 reinject_mark);

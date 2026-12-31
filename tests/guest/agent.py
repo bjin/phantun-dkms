@@ -31,6 +31,7 @@ SO_RCVBUFFORCE = 33
 SO_TIMESTAMPNS = 35
 SOL_UDP = 17
 UDP_SEGMENT = 103
+UDP_GRO = 104
 SO_ZEROCOPY = 60
 MSG_ZEROCOPY = 0x4000000
 IP_OPTIONS = 4
@@ -106,7 +107,7 @@ class Agent:
 
     # UDP application sockets
 
-    def op_udp_open(self, ns, addr, port, device=None, mark=None, tos=None, header_options=False):
+    def op_udp_open(self, ns, addr, port, device=None, mark=None, tos=None, header_options=False, gro=False):
         """header_options adds 40 bytes of IPv4 options, or 32 bytes of IPv6 destination options."""
         ipv6 = ":" in addr
         with Namespace(ns):
@@ -124,6 +125,8 @@ class Agent:
             sock.setsockopt(socket.IPPROTO_IPV6, IPV6_DSTOPTS, bytes([0, 3, 1, 28]) + bytes(28))
         elif header_options:
             sock.setsockopt(socket.IPPROTO_IP, IP_OPTIONS, b"\x01" * 40)
+        if gro:
+            sock.setsockopt(SOL_UDP, UDP_GRO, 1)
         sock.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 8 << 20)
         sock.bind((addr, port))
         return self.add(sock)
@@ -159,6 +162,17 @@ class Agent:
             payload, peer = sock.recvfrom(65535)
             received.append([payload.decode("latin-1"), peer[0], peer[1]])
         return received
+
+    def op_udp_recv_gro(self, id, timeout):
+        """Return one read from a UDP_GRO socket as [data, segment size], with size 0 for a single datagram."""
+        sock = self.files[id]
+        if not select.select([sock], [], [], timeout)[0]:
+            return None
+        data, ancillary, _, _ = sock.recvmsg(65535, 64)
+        sizes = [
+            struct.unpack("@i", value)[0] for level, kind, value in ancillary if (level, kind) == (SOL_UDP, UDP_GRO)
+        ]
+        return [data.decode("latin-1"), sizes[0] if sizes else 0]
 
     # Link-layer taps: they see frames before nft netdev ingress rules, and
     # frames sent through them bypass the sending namespace's IP stack.

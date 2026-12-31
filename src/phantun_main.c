@@ -400,15 +400,19 @@ static bool phantun_flow_matches_current_generation_locked(const struct pht_flow
     return phantun_seq_between(ack, flow->local_seq_window_start, flow->seq);
 }
 
+/* Clears an expired quarantine, so that it cannot return when jiffies wrap. */
+static bool phantun_flow_quarantine_active_locked(struct pht_flow *flow) {
+    lockdep_assert_held(&flow->lock);
+    if (flow->quarantine_prev_active && time_after_eq(jiffies, flow->quarantine_until_jiffies))
+        flow->quarantine_prev_active = false;
+    return flow->quarantine_prev_active;
+}
+
 static bool phantun_flow_should_drop_quarantined_packet_locked(struct pht_flow *flow,
                                                                const struct pht_l4_view *view) {
     lockdep_assert_held(&flow->lock);
-    if (phantun_tcp_is_bare_syn(view) || !flow->quarantine_prev_active)
+    if (phantun_tcp_is_bare_syn(view) || !phantun_flow_quarantine_active_locked(flow))
         return false;
-    if (time_after_eq(jiffies, flow->quarantine_until_jiffies)) {
-        flow->quarantine_prev_active = false;
-        return false;
-    }
     if (!phantun_flow_matches_quarantine_locked(flow, view))
         return false;
     if (flow->state == PHT_FLOW_STATE_ESTABLISHED &&
@@ -1191,11 +1195,14 @@ static void phantun_pre_routing_send_rstack(const struct phantun_pre_routing_ctx
 }
 
 static void phantun_pre_routing_deliver_udp(struct phantun_pre_routing_ctx *ctx) {
+    const unsigned int gso_size = skb_shinfo(ctx->skb)->gso_size;
+    const unsigned int datagrams = gso_size ? DIV_ROUND_UP(ctx->view.payload_len, gso_size) : 1;
+
     ctx->verdict = NF_STOLEN;
     if (pht_deliver_fake_tcp_payload(ctx->skb, &ctx->ep, &ctx->view, ctx->state,
                                      ctx->flows->reinject_mark)) {
-        pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
-        pht_stats_inc(PHT_STAT_UDP_REINJECT_FAILED_DROPPED);
+        pht_stats_add(PHT_STAT_UDP_PACKETS_DROPPED, datagrams);
+        pht_stats_add(PHT_STAT_UDP_REINJECT_FAILED_DROPPED, datagrams);
     }
 }
 
@@ -1779,10 +1786,57 @@ static unsigned int phantun_pre_routing_packet(struct phantun_pre_routing_ctx *c
     return ctx->verdict;
 }
 
-/* GRO can merge multiple fake-TCP packets into one skb before PRE_ROUTING.
- * Our translator relies on per-packet boundaries, so segment managed TCP GSO
- * skbs back into individual packets before running the state machine. They share
- * the endpoints and the reply metadata, which GRO requires to be equal.
+/* The batch equivalent of phantun_prepare_established_data_locked(). GRO merges
+ * only consecutive segments with equal acknowledgement numbers and flags, apart
+ * from PSH and FIN, so an established flow treats all of them alike. The
+ * exceptions depend on a single segment's sequence number: quarantine, a pending
+ * shaping slot inside the batch, and a batch that does not advance the ACK as a
+ * whole, because its first segments may do so at the edge of the sequence half
+ * space. False means that the segments have to be told apart; no state was
+ * changed.
+ */
+static bool phantun_prepare_batch_locked(struct pht_flow *flow, const struct pht_l4_view *view) {
+    const u32 seq = ntohl(view->tcp->seq);
+
+    lockdep_assert_held(&flow->lock);
+    if (flow->state != PHT_FLOW_STATE_ESTABLISHED || phantun_flow_quarantine_active_locked(flow))
+        return false;
+    if (flow->one_shot_shaping_rx_pending &&
+        flow->one_shot_shaping_rx_seq - seq < view->payload_len)
+        return false;
+    if (!phantun_seq_after_eq(seq + view->payload_len, flow->ack))
+        return false;
+    phantun_refresh_inbound_progress_locked(flow, view);
+    return true;
+}
+
+/* Deliver a GRO batch as one packet, and acknowledge it once. Returns false if it
+ * has to be segmented first; it was not touched then.
+ */
+static bool phantun_pre_routing_batch(struct phantun_pre_routing_ctx *ctx) {
+    const struct phantun_rx_action action = {.kind = PHT_RX_DELIVER, .reinject_payload = true};
+    struct pht_flow *flow;
+    bool prepared;
+
+    if (!phantun_tcp_is_established_ack(&ctx->view) ||
+        !pht_batch_can_become_udp(ctx->skb, &ctx->view))
+        return false;
+    flow = pht_flow_lookup(ctx->flows, &ctx->ep);
+    if (!flow)
+        return false;
+
+    spin_lock_bh(&flow->lock);
+    prepared = phantun_prepare_batch_locked(flow, &ctx->view);
+    spin_unlock_bh(&flow->lock);
+    if (prepared)
+        phantun_pre_routing_finish_rx(ctx, flow, &action, "established inbound batch");
+    pht_flow_put(flow);
+    return prepared;
+}
+
+/* The state machine needs to see individual packets, so split a GRO batch that
+ * phantun_pre_routing_batch() refused. The segments share the endpoints and the
+ * reply metadata, which GRO requires to be equal.
  */
 static unsigned int phantun_pre_routing_segment_gso(struct phantun_pre_routing_ctx *ctx) {
     netdev_features_t features = NETIF_F_SG | NETIF_F_IP_CSUM;
@@ -1867,6 +1921,8 @@ unsigned int phantun_pre_routing(void *priv, struct sk_buff *skb,
     }
 
     if (skb_is_gso(skb) && skb_is_gso_tcp(skb)) {
+        if (phantun_pre_routing_batch(&ctx))
+            return ctx.verdict;
         /* From here the packet is owned and cannot resume normal IPv6 extension
          * processing. Supply the TCP offset expected by segmentation helpers.
          */

@@ -437,6 +437,19 @@ application copies still deliver and refresh normal monotonic progress/liveness.
 The actual suppressed shaping candidate retains monotonic progress and a
 mandatory ACK. Oversized delivery is rejected before ACK/liveness changes.
 
+A GRO batch of an established flow is classified and committed as one packet. GRO
+only merges consecutive segments with equal acknowledgement numbers and flags,
+apart from `PSH` and `FIN`, so the result is the same as for the segments one by
+one, except that the batch gets a single ACK. The batch is segmented first, and
+every segment classified on its own, whenever a decision may differ between them:
+
+- the flow is not established, or the flags are not those of ordinary data
+- a previous generation is quarantined
+- the pending one-shot shaping slot lies inside the batch
+- the end of the batch does not advance the ACK, as for a late batch or a gap close to half the sequence space
+- a segment is too large to be delivered
+- the batch cannot be represented as a UDP GSO skb (8.4)
+
 The hook retains its lookup reference across both phases. Handshake payload
 delivery rechecks `ESTABLISHED` when committing progress; an already committed
 action can finish concurrently with later teardown without losing that
@@ -490,7 +503,7 @@ Behavior:
 - later higher-sequence responder payloads deliver normally
 - normal UDP ↔ fake-TCP translation follows
 - accepted inbound packet refreshes liveness suspicion, including pure `ACK` and handshake-response acknowledgement traffic
-- accepted inbound payload normally sends an immediate pure `ACK`
+- accepted inbound payload normally sends an immediate pure `ACK`, one per packet or GRO batch
 - that immediate payload `ACK` may be skipped only when this endpoint sent established fake-TCP payload data on the same flow within the fixed 250 ms suppression window
 - reserved first-payload control drops still send the immediate pure `ACK`; they are not eligible for suppression
 - receive-only flows and flows outside that window keep the previous immediate pure-`ACK` behavior
@@ -598,7 +611,7 @@ Behavior:
 - `seq` grows by outbound payload length
 - `ack` tracks peer `seq + payload_len`
 - accepted inbound packet refreshes liveness suspicion
-- accepted inbound payload normally sends an immediate pure `ACK`
+- accepted inbound payload normally sends an immediate pure `ACK`, one per packet or GRO batch
 - that immediate payload `ACK` may be skipped only when this endpoint sent established fake-TCP payload data on the same flow within the fixed 250 ms suppression window
 - the one suppressed shaping candidate still sends the immediate pure `ACK`; it is not eligible for ACK suppression and never postpones periodic keepalives
 - receive-only flows and flows outside that window keep the previous immediate pure-`ACK` behavior
@@ -801,6 +814,8 @@ The datagram is delivered before the hook returns, so a flow keeps its order. Th
 - `netif_rx()` puts datagrams behind packets that are already queued
 
 Some callers of the hook cannot be resumed: `br_netfilter` would continue to bridge the original frame, VRF continues with the skb that it passed in, and a caller that has already attached a route, such as SRv6 decapsulation or IPsec transport mode, may need it. Their datagrams are received again from the device with `netif_rx()`. As all packets of such a path take this way, they stay in order as well. The CPU's receive backlog can refuse them; that counts in `udp_reinject_failed_dropped` and leaves the flow alone.
+
+A GRO batch stays one skb: with `SKB_GSO_UDP_L4` instead of the TCP GSO type, it looks as if GRO had merged datagrams of the same sizes. Conntrack, firewall hooks and routing handle it once. The UDP stack splits it for sockets that did not enable `UDP_GRO`; for tunnel sockets such as kernel WireGuard's, it also computes the checksum of every datagram. Batches of more than 64 segments are split first. That is the limit of the kernel's own UDP GRO, and applications such as `wireguard-go` fail beyond it, but TCP GRO does not have it. Batches in which every segment still has its own header (`SKB_GSO_FRAGLIST`), and those whose checksums nobody has verified, are split as well.
 
 Result:
 

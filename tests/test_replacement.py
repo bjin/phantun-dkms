@@ -540,6 +540,24 @@ def test_replacement_quarantine_drops_delayed_old_generation_packet(family_link,
     assert_module_stats(vm, replacement_quarantine_dropped=2, flows_established=2, flows_current=1, rst_sent=0)
 
 
+def test_replacement_quarantine_separates_generations_in_batches(raw_link, vm):
+    app, peer = raw_link(replacement_quarantine_ms=60000)
+    peer.open(4095)
+    peer.send_data("old generation")
+    app.expect("old generation")
+    old_seq, old_ack = peer.seq, peer.ack
+    peer.drop_pure_acks()
+
+    peer.open(4095 * 100_000)
+    new_seq, new_ack = peer.seq, peer.ack
+    peer.seq, peer.ack = old_seq - len("old generation"), old_ack
+    peer.send_batch("delayed 1", "late2")
+    peer.seq, peer.ack = new_seq, new_ack
+    peer.send_batch("current 1", "current 2")
+    app.expect("current 1", "current 2")
+    assert_module_stats(vm, replacements_accepted=1, replacement_quarantine_dropped=2, rst_sent=0)
+
+
 def test_replacement_quarantine_drops_half_space_old_generation_packet(raw_link, vm):
     app, peer = raw_link(replacement_quarantine_ms=60000)
     peer.open(OLD_ISN)

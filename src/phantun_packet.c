@@ -660,9 +660,30 @@ int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
     return 0;
 }
 
+/* Whether the segments that GRO merged into @skb can be handed on as one skb,
+ * which looks as if GRO had merged datagrams. The UDP stack splits it for sockets
+ * that did not ask for that.
+ */
+bool pht_batch_can_become_udp(const struct sk_buff *skb, const struct pht_l4_view *view) {
+    const struct skb_shared_info *shinfo = skb_shinfo(skb);
+
+    /* The checksum in the TCP header cannot be verified, as it is not one of the
+     * whole batch. GRO has checked those of the segments.
+     */
+    if (skb->ip_summed != CHECKSUM_PARTIAL && !skb_csum_unnecessary(skb))
+        return false;
+    /* Every segment still has its own TCP header. */
+    if (shinfo->gso_type & SKB_GSO_FRAGLIST)
+        return false;
+    return shinfo->gso_size <= pht_udp_max_payload_len(view->family) &&
+           view->payload_len > shinfo->gso_size &&
+           view->payload_len <= shinfo->gso_size * PHT_MAX_UDP_GRO_SEGS;
+}
+
 /* Turn a fake-TCP packet with a verified checksum into the UDP datagram it
  * carries. The payload stays where it is: a UDP header and a new IP header go
- * directly in front of it, and the link-layer header follows them.
+ * directly in front of it, and the link-layer header follows them. A TCP GSO skb
+ * becomes a UDP one with the same payload boundaries.
  *
  * The result has to pass for a newly received datagram, so nothing that the
  * stack or an earlier hook attached to the TCP packet may stay: its mark,
@@ -677,13 +698,22 @@ static int pht_fake_tcp_to_udp(struct sk_buff *skb, const struct pht_endpoint_pa
     const unsigned int tcp_len = view->l4_hdr_len + view->payload_len;
     const unsigned int udp_len = sizeof(struct udphdr) + view->payload_len;
     const unsigned int shift = view->payload_offset - sizeof(struct udphdr) - ip_hdr_len;
-    const bool partial = skb->ip_summed == CHECKSUM_PARTIAL;
+    /* UDP segmentation fills in the checksums and expects a seed. */
+    const bool partial = skb->ip_summed == CHECKSUM_PARTIAL || skb_is_gso(skb);
     struct udphdr *uh;
     __wsum csum = 0;
 
     if (pskb_trim(skb, view->payload_offset + view->payload_len) ||
+        (skb_is_gso(skb) && skb_unclone(skb, GFP_ATOMIC)) ||
         skb_ensure_writable(skb, view->payload_offset))
         return -ENOMEM;
+
+    if (skb_is_gso(skb)) {
+        struct skb_shared_info *shinfo = skb_shinfo(skb);
+
+        shinfo->gso_type = SKB_GSO_UDP_L4 | (shinfo->gso_type & SKB_GSO_DODGY);
+        shinfo->gso_segs = DIV_ROUND_UP(view->payload_len, shinfo->gso_size);
+    }
 
     /* A verified TCP segment and its pseudo-header sum up to zero. The negated
      * sum of all but the payload and the addresses is therefore the sum of just
@@ -710,7 +740,7 @@ static int pht_fake_tcp_to_udp(struct sk_buff *skb, const struct pht_endpoint_pa
     uh->len = htons(udp_len);
     uh->check = 0;
     if (partial) {
-        /* GRO and local senders leave only a seed in the TCP header. */
+        /* So do GRO and local senders for TCP. */
         pht_set_partial_csum(skb, IPPROTO_UDP, &uh->check);
     } else {
         uh->check = csum_fold(
