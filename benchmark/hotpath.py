@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from math import inf, log, sqrt
+from math import expm1, inf, log, sinh, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 from threading import Thread
@@ -103,11 +103,16 @@ def measure(lab, start_tunnel):
 
 
 def change(pairs, metric):
-    """Return the mean relative change from base to worktree, and half its 95% confidence interval."""
+    """Return the mean relative change from base to worktree, and half its 95% confidence interval.
+
+    Ratios are averaged as logarithms, so that a change and its reversal cancel out.
+    """
     ratios = [log(worktree[metric] / base[metric]) for base, worktree in pairs]
+    delta = expm1(mean(ratios))
     if len(ratios) == 1:
-        return ratios[0], inf
-    return mean(ratios), T95[min(len(ratios), len(T95)) - 1] * stdev(ratios) / sqrt(len(ratios))
+        return delta, inf
+    margin = T95[min(len(ratios), len(T95)) - 1] * stdev(ratios) / sqrt(len(ratios))
+    return delta, (1 + delta) * sinh(margin)
 
 
 def describe_change(delta, margin):
