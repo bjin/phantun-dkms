@@ -124,15 +124,15 @@ Test modules are grouped by the behavior under test, not by address family; IPv6
 | `tests/test_module_stats.py` | `/sys/module/phantun/stats/*` counters, their agreement with README.md, and `skb:kfree_skb` drop attribution |
 | `tests/test_port_reservation.py` | `reserved_local_ports` TCP reservations across selector modes, namespaces, and address families |
 | `tests/test_selectors.py` | Which traffic is owned in both directions: `managed_local_ports`, `managed_remote_peers`, both together, `managed_netns`, `ip_families`, loopback, and dropping raw UDP sent to owned ports (fragments, IPv6 Destination Options) |
-| `tests/test_translation.py` | Basic UDP to fake-TCP translation: IPv4/IPv6 ping-pong, echo, four concurrent channels, zero-length UDP; sequence accounting across the wrap at 2^32; delivery of reordered, duplicated and gapped datagrams |
-| `tests/test_checksums.py` | Generated fake-TCP checksum state, reinjected UDP checksums at payload and GSO boundaries in both families, inbound bad-checksum drops |
+| `tests/test_translation.py` | Basic UDP to fake-TCP translation: IPv4/IPv6 ping-pong, echo, four concurrent channels, zero-length UDP; sequence accounting across the wrap at 2^32; delivery of reordered, duplicated and gapped datagrams; datagram boundaries and order of received GRO batches; IP and TCP options, fragments, and packets shared with a capture |
+| `tests/test_checksums.py` | Generated fake-TCP checksum state, translated UDP checksums at payload and GSO boundaries in both families (derived from a complete TCP checksum, or still partial), computed-zero UDP checksums, inbound bad-checksum drops |
 | `tests/test_payload_size.py` | Established-flow UDP GSO superframes, payload caps in both directions on a jumbo path, path-MTU drops |
-| `tests/test_netfilter.py` | Coexistence with conntrack/firewall policies, reinjection-cookie trust, forwarded fake TCP and raw UDP |
+| `tests/test_netfilter.py` | Coexistence with conntrack/firewall policies, what hooks before and after the module see of a received datagram, `br_netfilter` including a full receive backlog, reinjection-cookie trust, forwarded fake TCP and raw UDP |
 | `tests/test_metadata_routing.py` | Mark, DSCP, traffic class, UID, and oif propagation to fake TCP and route-cache keying |
 | `tests/test_topology.py` | Secondary, deprecated, and link-local addresses; route changes, device down and removal, IPv4/IPv6 address removal, and unrelated address changes that must keep the flow |
 | `tests/test_handshake_half_open.py` | SYN and SYN\|ACK loss retries, number and spacing of retransmissions, duplicate SYNs, retry exhaustion under continued stale ACK/data, half-open limits, queued UDP survival and exactly-once delivery through recovery |
 | `tests/test_handshake_shaping.py` | First and delayed one-shot hint hiding, mandatory control ACKs, reply progress with lost hints and no extra client data, handshake-only queue release, consumed-slot sequence reuse with missing history, ordinary application duplicates, and best-effort half-space retirement of an unconsumed slot |
-| `tests/test_emit_failures.py` | Local fake-TCP send failures in each handshake and established state (terminal sender `OUTPUT` drops), transient shaping-output queue pressure without blocking application replies, and full receive backlog on UDP reinjection |
+| `tests/test_emit_failures.py` | Local fake-TCP send failures in each handshake and established state (terminal sender `OUTPUT` drops), transient shaping-output queue pressure without blocking application replies |
 | `tests/test_packet_logging.py` | Bounded warning and replacement-info output under real packet floods, continued event accounting, and UDP delivery/recovery |
 | `tests/test_liveness.py` | Healthy idle survival past the hard-idle timeout, hard-idle expiry, periodic probes despite successful/failed output, bidirectional payload-loss survival over a delayed live control path, half-open queued UDP recovery before hard idle, inbound-loss timeout and reinitiation, idle-ACK suppression |
 | `tests/test_replacement.py` | Simultaneous-open collisions and late-handoff completion with queued UDP, protected admission under remote saturation, established generation replacement and protection, quarantine, reordered opener retry and data recovery, retired-record eviction |
@@ -140,11 +140,7 @@ Test modules are grouped by the behavior under test, not by address family; IPv6
 | `tests/test_wireguard.py` | End-to-end kernel WireGuard over IPv4 and IPv6 underlays, endpoint roaming, TIME_WAIT ACK metadata |
 
 The raw-IP checksum cases in `tests/test_checksums.py` verify packet bytes
-independently of skb checksum flags, but do not force nonlinear source skbs or
-odd source offsets. Dedicated coverage of nonlinear layouts, odd offsets,
-source-range rejection, and computed-zero checksums is not part of the
-persistent suite. Those cases were exercised using a temporary kernel probe; no
-reusable probe is checked into this repository.
+independently of skb checksum flags.
 
 ### Scripted peer
 
@@ -165,6 +161,7 @@ def test_example(raw_link, vm):
 - `expect()` is strict: the next segment on the tuple must match. A failure prints the whole exchange.
 - `expect_silence()` proves that the module sent nothing else, without sleeping. It pings the module's kernel behind the peer's last packet. Both pass through the same per-CPU queue in order, so any reply arrives before the ping's. It cannot rule out output from a timer.
 - The peer's port is not managed by the module, and its own kernel never sees the segments, so nothing else answers.
+- `send_batch()` sends several payloads as one GSO skb, which is what GRO makes of consecutive segments. The test network has no GRO of its own, because it depends on timing.
 - The default handshake and keepalive timers are longer than any test. Set them to test retransmissions.
 
 ### Where new tests and helpers go

@@ -1,7 +1,11 @@
-"""Generated fake-TCP / reinjected UDP checksums and inbound checksum verification."""
+"""Generated fake-TCP / translated UDP checksums and inbound checksum verification."""
+
+import socket
+import struct
 
 import pytest
 
+from guest import wire
 from helpers import (
     NS6_ADDR_A,
     NS6_ADDR_B,
@@ -11,6 +15,7 @@ from helpers import (
     NS_B,
     PORTS_A,
     PORTS_B,
+    RAW_PEER_PORT,
     assert_completed,
     assert_module_stats,
     cleanup_netns_topology,
@@ -18,6 +23,7 @@ from helpers import (
     load_managed_module,
     parse_guest_json,
     run_netns_scenario,
+    set_link_mtu,
     spawn_netns_scenario,
     wait_for_stat,
 )
@@ -192,7 +198,7 @@ def test_ipv6_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_modu
 
 @pytest.mark.parametrize("ipv6", [False, True], ids=["ipv4", "ipv6"])
 @pytest.mark.parametrize("gso", [False, True], ids=["datagrams", "gso"])
-def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module, vm, ipv6, gso):
+def test_netns_translated_udp_checksums_cover_payload_boundaries(phantun_module, vm, ipv6, gso):
     load_managed_module(phantun_module)
     ensure_netns_topology(vm, with_ipv6=ipv6)
     src_addr, dst_addr = (NS6_ADDR_A, NS6_ADDR_B) if ipv6 else (NS_ADDR_A, NS_ADDR_B)
@@ -264,12 +270,13 @@ def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module,
         )
         assert_completed(sender, "UDP checksum boundary sender")
         capture_result = capture.communicate(timeout=25)
-        assert_completed(capture_result, "reinjected UDP checksum capture")
+        assert_completed(capture_result, "translated UDP checksum capture")
         packets = parse_guest_json(capture_result.stdout, "UDP checksum capture")["packets"]
         if [packet["payload"] for packet in packets] != payloads:
-            pytest.fail(f"reinjected UDP payload boundaries changed: {packets!r}")
-        if not all(packet["checksum_valid"] for packet in packets):
-            pytest.fail(f"reinjected UDP checksum is invalid: {packets!r}")
+            pytest.fail(f"translated UDP payload boundaries changed: {packets!r}")
+        # veth passes the sender's CHECKSUM_PARTIAL on, and so does the module.
+        if not all(packet["checksum"] in ("valid", "partial_seed") for packet in packets):
+            pytest.fail(f"translated UDP checksum is invalid: {packets!r}")
         server_result = server.communicate(timeout=25)
         assert_completed(server_result, "UDP checksum boundary receiver")
         received = parse_guest_json(server_result.stdout, "UDP checksum receiver")["received"]
@@ -281,6 +288,47 @@ def test_netns_reinjected_udp_checksums_cover_payload_boundaries(phantun_module,
         if server is not None:
             server.terminate()
         cleanup_netns_topology(vm)
+
+
+def zero_checksum_payload(src, dst):
+    """Return a payload whose UDP checksum is computed as zero, which is sent as 0xFFFF."""
+    header = struct.pack("!HHHH", RAW_PEER_PORT, PORTS_A[0], 10, 0)
+    pseudo = wire.pseudo_header(wire.address_bytes(src), wire.address_bytes(dst), socket.IPPROTO_UDP, 10)
+    return wire.checksum(pseudo + header).to_bytes(2, "big")
+
+
+def test_verified_tcp_checksum_becomes_a_valid_udp_checksum(family_link, vm):
+    """The module derives it from the TCP checksum, without looking at the payload."""
+    app, peer = family_link()
+    set_link_mtu(vm, 3000)
+    src, dst = peer.local.addr, peer.module.addr
+    largest = 1452 if wire.is_ipv6(src) else 1472
+    payloads = [b"A", b"BCD", b"e" * 1439, b"f" * largest, bytes(64), b"\xff" * 65, zero_checksum_payload(src, dst)]
+    # Twice each: as they are, and behind TCP options.
+    sent = [(payload, options) for options in (b"", b"\x01" * 8) for payload in payloads]
+    peer.open(4095)
+    capture = spawn_netns_scenario(
+        vm,
+        NS_A,
+        "capture_udp_packets",
+        {
+            "bind_addr": src,
+            "bind_port": RAW_PEER_PORT,
+            "target_addr": dst,
+            "target_port": PORTS_A[0],
+            "count": len(sent),
+            "timeout_sec": 20,
+        },
+    )
+    for payload, options in sent:
+        peer.send("ack", payload, tcp_options=options)
+        peer.seq += len(payload)
+    result = capture.communicate(timeout=25)
+    assert_completed(result, "translated UDP capture")
+    packets = parse_guest_json(result.stdout, "translated UDP capture")["packets"]
+    assert [packet["payload"].encode("latin-1") for packet in packets] == [payload for payload, _ in sent]
+    assert [packet["checksum"] for packet in packets] == ["valid"] * len(sent)
+    app.expect(*(payload for payload, _ in sent))
 
 
 @pytest.mark.parametrize("flags, payload", [("syn", ""), ("ack", "junk")], ids=["syn", "unknown-ack"])

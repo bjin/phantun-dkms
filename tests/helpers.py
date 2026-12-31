@@ -350,6 +350,11 @@ def ensure_netns_topology(vm, with_ipv6=False, namespace_delay_sec=0):
     vm.run("\n".join(commands))
 
 
+def set_link_mtu(vm, mtu):
+    for namespace, device in ((NS_A, VETH_A), (NS_B, VETH_B)):
+        run_in_netns(vm, namespace, ["ip", "link", "set", device, "mtu", str(mtu)])
+
+
 def netns_link_mac(vm, namespace, dev):
     res = run_in_netns(vm, namespace, ["ip", "-j", "link", "show", "dev", dev])
     links = json.loads(res.stdout)

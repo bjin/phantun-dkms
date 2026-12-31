@@ -12,7 +12,6 @@ from helpers import (
     PORTS_A,
     PORTS_B,
     VETH_A,
-    VETH_B,
     assert_completed,
     assert_module_stats,
     cleanup_netns_topology,
@@ -22,6 +21,7 @@ from helpers import (
     read_module_stat,
     run_in_netns,
     run_netns_scenario,
+    set_link_mtu,
     spawn_netns_scenario,
     wait_for_stat,
 )
@@ -160,11 +160,6 @@ def test_ipv6_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
     finally:
         server.terminate()
         cleanup_netns_topology(vm)
-
-
-def set_link_mtu(vm, mtu):
-    for namespace, device in ((NS_A, VETH_A), (NS_B, VETH_B)):
-        run_in_netns(vm, namespace, ["ip", "link", "set", device, "mtu", str(mtu)])
 
 
 def test_outbound_payload_cap_does_not_depend_on_mtu(family_link, vm):

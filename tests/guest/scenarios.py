@@ -998,8 +998,8 @@ def capture_udp_packets(config):
     family = socket.AF_INET6 if ":" in src_addr else socket.AF_INET
     packets = []
 
-    # Raw IP sockets observe the manufactured UDP packet before UDP delivery,
-    # independently of CHECKSUM_UNNECESSARY. IPv6 raw sockets omit the IP
+    # Raw IP sockets observe the translated UDP packet before UDP delivery,
+    # independently of skb checksum flags. IPv6 raw sockets omit the IP
     # header; binding the exact destination supplies its pseudo-header address.
     with socket.socket(family, socket.SOCK_RAW, socket.IPPROTO_UDP) as raw_sock:
         raw_sock.bind(_addr_tuple(dst_addr, 0))
@@ -1029,12 +1029,13 @@ def capture_udp_packets(config):
                 continue
             segment = segment[:udp_len]
             pseudo = wire.pseudo_header(src_bytes, dst_bytes, socket.IPPROTO_UDP, udp_len)
-            packets.append(
-                {
-                    "payload": segment[8:].decode(),
-                    "checksum_valid": udp_check != 0 and wire.checksum(pseudo + segment) == 0,
-                }
-            )
+            if udp_check != 0 and wire.checksum(pseudo + segment) == 0:
+                state = "valid"
+            elif udp_check == wire.ones_complement_sum(pseudo):
+                state = "partial_seed"
+            else:
+                state = "invalid"
+            packets.append({"payload": segment[8:].decode("latin-1"), "checksum": state})
 
     _emit({"packets": packets})
 

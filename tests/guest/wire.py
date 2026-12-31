@@ -59,15 +59,28 @@ def _corrupt(value):
     return value ^ 1
 
 
-def build_ip(src, dst, protocol, body, *, tos=0, ip_id=0, frag_off=0, ttl=64, corrupt_checksum=False):
-    """Return a complete IPv4 or IPv6 packet, chosen by the address family."""
+def build_ip(
+    src, dst, protocol, body, *, tos=0, ip_id=0, frag_off=0, ttl=64, corrupt_checksum=False, padded_header=False
+):
+    """Return a complete IPv4 or IPv6 packet, chosen by the address family.
+
+    padded_header adds IPv4 NOP options, or IPv6 Hop-by-Hop and Destination Options headers.
+    """
     src_bytes, dst_bytes = address_bytes(src), address_bytes(dst)
     if is_ipv6(src):
+        if padded_header:
+            # Each is 8 bytes long and contains one PadN option.
+            for option_header in (socket.IPPROTO_DSTOPTS, socket.IPPROTO_HOPOPTS):
+                body = struct.pack("!BBBB4x", protocol, 0, 1, 4) + body
+                protocol = option_header
         return struct.pack("!IHBB", (6 << 28) | (tos << 20), len(body), protocol, ttl) + src_bytes + dst_bytes + body
 
+    options = b"\x01" * 4 if padded_header else b""
+
     def header(check):
-        fields = (0x45, tos, 20 + len(body), ip_id, frag_off, ttl, protocol, check)
-        return struct.pack("!BBHHHBBH", *fields) + src_bytes + dst_bytes
+        length = 20 + len(options)
+        fields = (0x40 | length // 4, tos, length + len(body), ip_id, frag_off, ttl, protocol, check)
+        return struct.pack("!BBHHHBBH", *fields) + src_bytes + dst_bytes + options
 
     check = checksum(header(0))
     return header(_corrupt(check) if corrupt_checksum else check) + body
@@ -84,18 +97,22 @@ def build_tcp(
     ack=0,
     payload=b"",
     window=65535,
+    tcp_options=b"",
+    partial_tcp_checksum=False,
     corrupt_tcp_checksum=False,
     **ip_options,
 ):
+    """partial_tcp_checksum leaves only the seed that goes with CHECKSUM_PARTIAL."""
     if isinstance(payload, str):
         payload = payload.encode()
+    header_len = 20 + len(tcp_options)
 
     def segment(check):
-        header = (sport, dport, seq & U32, ack & U32, 5 << 4, parse_flags(flags), window, check, 0)
-        return struct.pack("!HHIIBBHHH", *header) + payload
+        header = (sport, dport, seq & U32, ack & U32, header_len // 4 << 4, parse_flags(flags), window, check, 0)
+        return struct.pack("!HHIIBBHHH", *header) + tcp_options + payload
 
-    pseudo = pseudo_header(address_bytes(src), address_bytes(dst), socket.IPPROTO_TCP, 20 + len(payload))
-    check = checksum(pseudo + segment(0))
+    pseudo = pseudo_header(address_bytes(src), address_bytes(dst), socket.IPPROTO_TCP, header_len + len(payload))
+    check = ones_complement_sum(pseudo) if partial_tcp_checksum else checksum(pseudo + segment(0))
     if corrupt_tcp_checksum:
         check = _corrupt(check)
     return build_ip(src, dst, socket.IPPROTO_TCP, segment(check), **ip_options)

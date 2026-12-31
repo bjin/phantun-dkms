@@ -31,6 +31,14 @@ SO_RCVBUFFORCE = 33
 SO_TIMESTAMPNS = 35
 SOL_UDP = 17
 UDP_SEGMENT = 103
+SOL_PACKET = 263
+PACKET_VNET_HDR = 15
+VIRTIO_NET_HDR_F_NEEDS_CSUM = 1
+VIRTIO_NET_HDR_GSO_TCPV4 = 1
+VIRTIO_NET_HDR_GSO_TCPV6 = 4
+ETH_HLEN = 14
+TCP_HLEN = 20
+TCP_CHECK_OFFSET = 16
 COMPARISONS = {"==": operator.eq, "!=": operator.ne, ">=": operator.ge, "<=": operator.le}
 
 
@@ -146,6 +154,18 @@ class Agent:
             if index and delay:
                 time.sleep(delay)
             self.files[id].send(frame.encode("latin-1"))
+
+    def op_tap_send_gso(self, ns, device, frame, gso_size):
+        """Send one TCP GSO frame. veth hands it over whole, like a batch that GRO merged."""
+        frame = frame.encode("latin-1")
+        ipv6 = frame[ETH_HLEN] >> 4 == 6
+        tcp_start = ETH_HLEN + (40 if ipv6 else 20)
+        gso_type = VIRTIO_NET_HDR_GSO_TCPV6 if ipv6 else VIRTIO_NET_HDR_GSO_TCPV4
+        fields = (VIRTIO_NET_HDR_F_NEEDS_CSUM, gso_type, tcp_start + TCP_HLEN, gso_size, tcp_start, TCP_CHECK_OFFSET)
+        with Namespace(ns), socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0) as sock:
+            sock.setsockopt(SOL_PACKET, PACKET_VNET_HDR, 1)
+            sock.bind((device, 0))
+            sock.send(struct.pack("=BBHHHH", *fields) + frame)
 
     def op_tap_recv(self, id, timeout):
         """Wait for one inbound frame, then drain the queue: [[time, frame], ...]."""

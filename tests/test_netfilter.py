@@ -4,14 +4,15 @@ import uuid
 
 import pytest
 
+from endpoints import RawPeer, UdpSocket
 from helpers import (
     NS_A,
     NS_ADDR_A,
     NS_ADDR_B,
     NS_B,
-    NetnsNftProbe,
     PORTS_A,
     PORTS_B,
+    VETH_A,
     assert_completed,
     assert_module_stats,
     cleanup_netns_topology,
@@ -22,11 +23,12 @@ from helpers import (
     make_nft_probe,
     match_tuple,
     parse_guest_json,
+    read_module_stats,
     require_guest_command,
+    require_nft_or_skip,
     run_in_netns,
     run_netns_scenario,
     spawn_netns_scenario,
-    wait_for_guest_file,
     wait_for_stat,
 )
 
@@ -302,138 +304,135 @@ def test_netns_reinjected_udp_is_established_without_explicit_port_allow(phantun
         cleanup_netns_topology(vm)
 
 
-def test_netns_tcp_mark_collision_does_not_bypass_translation(phantun_module, vm):
-    if not require_guest_command(vm, "nft"):
-        pytest.skip("nft is not available in the guest")
-    load_managed_module(phantun_module)
-    ensure_netns_topology(vm)
-    src_port, dst_port = PORTS_A[0], PORTS_B[0]
-    table = f"phantun_cookie_{uuid.uuid4().hex[:8]}"
-    received_file = f"/tmp/phantun-cookie-received-{uuid.uuid4().hex}"
-    server = None
+def test_decapsulated_udp_resumes_the_receive_path(family_link, vm):
+    """PRE_ROUTING hooks run again for the datagram, but the device does not receive it a second time.
+
+    What earlier hooks attached to the packet does not classify the datagram.
+    """
+    require_nft_or_skip(vm)
+    app, peer = family_link()
+    remote, local = peer.local, peer.module
+    udp, tcp = (match_tuple(proto, remote.addr, remote.port, local.addr, local.port) for proto in ("udp", "tcp"))
+    peer.open(4095)
+
+    make_nft_probe(vm, NS_A, "prerouting", [("tag", tcp, "meta mark set 0x42 meta priority set 1:2 notrack")])
+    device = make_nft_probe(vm, NS_A, "ingress", [("udp", udp, "accept")], device=local.device)
+    early = make_nft_probe(vm, NS_A, "prerouting", [("udp", udp, "accept")], priority=-450)
+    mac = vm.agent.call("mac", ns=remote.namespace, device=remote.device)
+    source_mac = ":".join(mac[index : index + 2] for index in range(0, 12, 2))
+    later = make_nft_probe(
+        vm,
+        NS_A,
+        "input",
+        [
+            ("untagged", f"{udp} meta mark 0 meta priority 0 ct state new,established", "continue"),
+            ("link_header", f"{udp} ether saddr {source_mac}", "continue"),
+        ],
+    )
+    peer.send_data("in place")
+    app.expect("in place")
+    assert device.packets(vm, "udp") == 0
+    assert early.packets(vm, "udp") == 1
+    assert later.packets(vm, "untagged") == 1
+    assert later.packets(vm, "link_header") == 1
+
+
+@pytest.fixture
+def bridged_link(raw_link, vm):
+    """raw_link with the module's address on a bridge, whose br_netfilter runs PRE_ROUTING hooks.
+
+    Such packets have to be received a second time, from the bridge.
+    """
+    if vm.run("modprobe br_netfilter", check=False).returncode:
+        pytest.skip("br_netfilter is not available in the guest")
+    _, veth_peer = raw_link()
+    local = veth_peer.module._replace(device="br0", port=PORTS_A[1])
+    commands = [
+        "ip link add br0 type bridge",
+        f"ip addr flush dev {VETH_A}",
+        f"ip route flush dev {VETH_A}",
+        f"ip link set {VETH_A} master br0",
+        f"ip addr add {local.addr}/24 dev br0",
+        "ip link set br0 up",
+        "sysctl -qw net.bridge.bridge-nf-call-iptables=1",
+    ]
+    run_in_netns(vm, NS_A, " && ".join(commands))
+    app, peer = UdpSocket(vm, local, veth_peer.local), RawPeer(vm, veth_peer.local, local)
+    peer.open(4095)
+    return app, peer
+
+
+def test_fake_tcp_through_bridge_netfilter(bridged_link, vm):
+    require_nft_or_skip(vm)
+    app, peer = bridged_link
+    udp = match_tuple("udp", peer.local.addr, peer.local.port, peer.module.addr, peer.module.port)
+    device = make_nft_probe(vm, NS_A, "ingress", [("udp", udp, "accept")], device=peer.module.device)
+    peer.send_data("bridged")
+    app.expect("bridged")
+    batch = ["payload-1", "payload-2", "3"]
+    peer.send_batch(*batch)
+    app.expect(*batch)
+    assert device.packets(vm, "udp") == 1 + len(batch)
+    assert_module_stats(vm, udp_packets_dropped=0, rst_sent=0)
+
+
+def test_reinjection_pressure_drops_datagrams_but_keeps_flow(bridged_link, vm):
+    count, backlog = 60, 20
+    app, peer = bridged_link
+    # The module splits the batch in one softirq. Nothing drains the CPU's backlog
+    # meanwhile, so the datagrams that it reinjects, and their ACKs, overflow it.
+    default_backlog = vm.run("sysctl -n net.core.netdev_max_backlog").stdout.strip()
+    vm.run(f"sysctl -qw net.core.netdev_max_backlog={backlog}")
     try:
-        run_in_netns(vm, NS_B, ["nft", "add", "table", "inet", table])
-        run_in_netns(vm, NS_B, ["nft", "add", "set", "inet", table, "cookies", "{ type mark; flags dynamic; size 4; }"])
-        run_in_netns(
-            vm,
-            NS_B,
-            [
-                "nft",
-                "add",
-                "chain",
-                "inet",
-                table,
-                "ingress",
-                "{ type filter hook prerouting priority -450; policy accept; }",
-            ],
-        )
-        # Observe the actual per-netns cookie on manufactured UDP before the
-        # module clears it, without depending on private struct layout.
-        run_in_netns(
-            vm,
-            NS_B,
-            [
-                "nft",
-                "add",
-                "rule",
-                "inet",
-                table,
-                "ingress",
-                "ip",
-                "saddr",
-                NS_ADDR_A,
-                "ip",
-                "daddr",
-                NS_ADDR_B,
-                "udp",
-                "dport",
-                str(dst_port),
-                "meta",
-                "mark",
-                "!=",
-                "0",
-                "add",
-                "@cookies",
-                "{ meta mark }",
-            ],
-        )
-        server = spawn_netns_scenario(
-            vm,
-            NS_B,
-            "recv_many",
-            {
-                "bind_addr": NS_ADDR_B,
-                "bind_port": dst_port,
-                "count": 2,
-                "timeout_sec": 20,
-                "first_received_file": received_file,
-            },
-        )
-        sender_config = {
-            "bind_addr": NS_ADDR_A,
-            "bind_port": src_port,
-            "target_addr": NS_ADDR_B,
-            "target_port": dst_port,
-        }
-        warmup = run_netns_scenario(vm, NS_A, "send_many", {**sender_config, "payloads": ["warmup"]}, timeout=10)
-        assert_completed(warmup, "mark-collision warm-up")
-        wait_for_guest_file(vm, received_file)
-        cookie_result = run_in_netns(vm, NS_B, ["nft", "-j", "list", "set", "inet", table, "cookies"])
-        cookie_data = parse_guest_json(cookie_result.stdout, "reinjection cookie set")
-        cookies = [
-            value for entry in cookie_data["nftables"] if "set" in entry for value in entry["set"].get("elem", [])
-        ]
-        if len(cookies) != 1:
-            pytest.fail(f"expected one observed reinjection cookie: {cookie_data!r}")
-        cookie = int(cookies[0], 0) if isinstance(cookies[0], str) else cookies[0]
-        if not isinstance(cookie, int) or cookie == 0:
-            pytest.fail(f"invalid observed reinjection cookie: {cookie_data!r}")
-        run_in_netns(
-            vm,
-            NS_B,
-            [
-                "nft",
-                "add",
-                "rule",
-                "inet",
-                table,
-                "ingress",
-                "ip",
-                "saddr",
-                NS_ADDR_A,
-                "ip",
-                "daddr",
-                NS_ADDR_B,
-                "tcp",
-                "sport",
-                str(src_port),
-                "tcp",
-                "dport",
-                str(dst_port),
-                "meta",
-                "mark",
-                "set",
-                str(cookie),
-                "counter",
-                "comment",
-                "cookie_collision",
-            ],
-        )
-        sender = run_netns_scenario(vm, NS_A, "send_many", {**sender_config, "payloads": ["marked-data"]}, timeout=10)
-        assert_completed(sender, "mark-collision sender")
-        result = server.communicate(timeout=25)
-        assert_completed(result, "mark-collision receiver")
-        received = parse_guest_json(result.stdout, "mark-collision receiver")["received"]
-        if [entry["message"] for entry in received] != ["warmup", "marked-data"]:
-            pytest.fail(f"TCP carrying the UDP reinjection cookie bypassed translation: {received!r}")
-        if NetnsNftProbe(NS_B, "inet", table, "ingress").packets(vm, "cookie_collision") == 0:
-            pytest.fail("the TCP reinjection-mark collision was not exercised")
+        peer.send_batch(*(f"datagram-{index:03}" for index in range(count)))
+        delivered = len(vm.agent.call("udp_recv", id=app.id, count=count, timeout=1))
     finally:
-        if server is not None:
-            server.terminate()
-        run_in_netns(vm, NS_B, ["nft", "delete", "table", "inet", table], check=False)
-        vm.run(["rm", "-f", received_file], check=False)
-        cleanup_netns_topology(vm)
+        vm.run(f"sysctl -qw net.core.netdev_max_backlog={default_backlog}")
+    failed = read_module_stats(vm)["udp_reinject_failed_dropped"]
+    assert 0 < failed < count
+    assert delivered == count - failed
+    assert_module_stats(vm, udp_packets_dropped=failed, flows_created=1, flows_current=1, rst_sent=0)
+
+    peer.send_data("after-pressure")
+    app.expect("after-pressure")
+
+
+def test_tcp_mark_collision_does_not_bypass_translation(raw_link, vm):
+    require_nft_or_skip(vm)
+    app, peer = raw_link()
+    peer.open(4095)
+    udp, tcp = (
+        match_tuple(proto, peer.local.addr, peer.local.port, peer.module.addr, peer.module.port)
+        for proto in ("udp", "tcp")
+    )
+    # Read the per-namespace cookie from a translated datagram before the module
+    # clears it, without depending on private struct layout.
+    table = f"phantun_cookie_{uuid.uuid4().hex[:8]}"
+    run_in_netns(
+        vm,
+        NS_A,
+        [
+            "nft",
+            f"add table inet {table}\n"
+            f"add set inet {table} cookies {{ type mark; flags dynamic; size 4; }}\n"
+            f"add chain inet {table} early {{ type filter hook prerouting priority -450; policy accept; }}\n"
+            f"add rule inet {table} early {udp} meta mark != 0 add @cookies {{ meta mark }}",
+        ],
+    )
+    peer.send_data("cookie")
+    app.expect("cookie")
+    listing = run_in_netns(vm, NS_A, ["nft", "-j", "list", "set", "inet", table, "cookies"])
+    cookie_data = parse_guest_json(listing.stdout, "reinjection cookie set")
+    cookies = [value for entry in cookie_data["nftables"] if "set" in entry for value in entry["set"].get("elem", [])]
+    if len(cookies) != 1:
+        pytest.fail(f"expected one observed reinjection cookie: {cookie_data!r}")
+    cookie = int(cookies[0], 0) if isinstance(cookies[0], str) else cookies[0]
+    assert cookie
+
+    collision = make_nft_probe(vm, NS_A, "prerouting", [("collision", tcp, f"meta mark set {cookie:#x}")])
+    peer.send_data("marked-data")
+    app.expect("marked-data")
+    assert collision.packets(vm, "collision") == 1
 
 
 def test_netns_old_reinject_mark_constant_does_not_bypass_raw_udp_drop(phantun_module, vm):

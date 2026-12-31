@@ -274,6 +274,20 @@ static int phantun_parse_udp_skb(struct sk_buff *skb, struct pht_l4_view *view) 
     return pht_parse_ipv6_udp(skb, view);
 }
 
+/* Netfilter selected the family before invoking the hook; do not infer it again
+ * from skb metadata or probe an unrelated IP parser.
+ */
+static int phantun_parse_transport(u8 pf, struct sk_buff *skb, struct pht_l4_view *view) {
+    switch (pf) {
+    case NFPROTO_IPV4:
+        return pht_parse_ipv4_transport(skb, view);
+    case NFPROTO_IPV6:
+        return pht_parse_ipv6_transport(skb, view);
+    default:
+        return -EAFNOSUPPORT;
+    }
+}
+
 static int phantun_validate_tcp_checksums(const struct sk_buff *skb,
                                           const struct pht_l4_view *view) {
     if (view->family == AF_INET)
@@ -688,30 +702,6 @@ static enum phantun_send_result phantun_flush_queued_udp(struct pht_flow *flow) 
     return result;
 }
 
-static int phantun_reinject_inbound_payload(const struct pht_endpoint_pair *ep,
-                                            const struct sk_buff *skb,
-                                            const struct pht_l4_view *view, struct net *net,
-                                            struct net_device *dev) {
-    struct pht_flow_table *flows;
-
-    if (!view->payload_len)
-        return 0;
-
-    /* netif_rx() derives receive namespace from skb->dev.  PRE_ROUTING
-     * should hand us an ingress device from state->net; make that contract
-     * explicit before manufacturing a UDP packet for local delivery.
-     */
-    if (!net || !dev || dev_net(dev) != net)
-        return -EINVAL;
-
-    flows = phantun_net_hook_flows(net);
-    if (!flows)
-        return -EINVAL;
-
-    return pht_reinject_udp_payload_from_skb(dev, ep, skb, view->payload_offset, view->payload_len,
-                                             flows->reinject_mark);
-}
-
 enum phantun_rx_action_kind {
     PHT_RX_DONE,
     PHT_RX_DELIVER,
@@ -808,38 +798,6 @@ static void phantun_prepare_payload_locked(struct pht_flow *flow, const struct p
     action->kind = PHT_RX_DELIVER;
     action->reinject_payload = reinject;
     phantun_refresh_inbound_progress_locked(flow, view);
-}
-
-static int phantun_finalize_established_rx(
-    struct pht_flow *flow, const struct pht_endpoint_pair *ep, const struct sk_buff *skb,
-    const struct pht_l4_view *view, struct net *net, struct net_device *dev,
-    const struct phantun_rx_action *action, const struct pht_tx_meta *reply_meta) {
-    int ret = 0;
-
-    if (action->reinject_payload) {
-        ret = phantun_reinject_inbound_payload(ep, skb, view, net, dev);
-        if (ret == -ENOBUFS || ret == -ENOMEM) {
-            pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
-            pht_stats_inc(PHT_STAT_UDP_REINJECT_FAILED_DROPPED);
-            ret = 0;
-        } else if (ret) {
-            return ret;
-        }
-    }
-
-    if (view->payload_len) {
-        /* The one suppressed hint still requires a prompt pure ACK; recent
-         * application output must not suppress this control acknowledgement.
-         */
-        if (action->reinject_payload && phantun_should_suppress_idle_ack(flow)) {
-            pht_stats_inc(PHT_STAT_IDLE_ACKS_SUPPRESSED);
-        } else {
-            ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, reply_meta);
-            if (phantun_io_error_is_transient(ret))
-                ret = 0;
-        }
-    }
-    return ret;
 }
 
 static int phantun_confirm_outbound_udp_conntrack(struct sk_buff *skb) {
@@ -1179,49 +1137,6 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
     return NF_STOLEN;
 }
 
-/* GRO can merge multiple fake-TCP packets into one skb before PRE_ROUTING.
- * Our translator relies on per-packet boundaries, so segment managed TCP GSO
- * skbs back into individual packets before running the state machine.
- */
-static unsigned int phantun_pre_routing_segment_gso(void *priv, struct sk_buff *skb,
-                                                    const struct nf_hook_state *state) {
-    netdev_features_t features = NETIF_F_SG | NETIF_F_IP_CSUM;
-    struct sk_buff *segs;
-    struct sk_buff *seg;
-    struct sk_buff *next;
-    long err;
-
-    if (!skb_is_gso(skb) || !skb_is_gso_tcp(skb))
-        return NF_ACCEPT;
-    if (skb->protocol == htons(ETH_P_IPV6))
-        features = NETIF_F_SG | NETIF_F_IPV6_CSUM;
-
-    segs = SKB_GSO_SEGMENT_COMPAT(skb, features, false);
-    if (IS_ERR_OR_NULL(segs)) {
-        err = IS_ERR(segs) ? PTR_ERR(segs) : -EINVAL;
-        pht_pr_warn_rl("failed to segment inbound TCP GRO skb: %ld\n", err);
-        return NF_DROP;
-    }
-
-    consume_skb(skb);
-
-    skb_list_walk_safe(segs, seg, next) {
-        unsigned int verdict;
-
-        skb_mark_not_on_list(seg);
-        /* The dispatcher owns NF_STOLEN segments; the loop releases every
-         * other verdict exactly once, including unexpected unowned traffic.
-         */
-        verdict = phantun_pre_routing(priv, seg, state);
-        if (verdict == NF_ACCEPT)
-            pht_pr_warn_rl("segmented inbound TCP packet unexpectedly escaped fake-TCP handler\n");
-        if (verdict != NF_STOLEN)
-            kfree_skb(seg);
-    }
-
-    return NF_STOLEN;
-}
-
 /* Drop raw UDP sent to an owned tuple. The hook has already exempted
  * reinjected packets and checked the selectors and local delivery.
  */
@@ -1240,20 +1155,23 @@ static unsigned int phantun_pre_routing_udp_drop(struct sk_buff *skb,
     return NF_STOLEN;
 }
 
-/* Per-packet PRE_ROUTING input shared by the fake-TCP handlers. @skb and
- * @view borrow the hooked packet; @tx_meta is reply-scoped metadata for
- * packets answering it directly and must not be persisted in a flow. Every
- * packet that reaches the handlers ends in NF_DROP, so they only produce side
- * effects.
+/* Per-packet PRE_ROUTING input shared by the fake-TCP handlers. @tx_meta is
+ * reply-scoped metadata for packets answering it directly and must not be
+ * persisted in a flow.
+ *
+ * Owned fake TCP never reaches the TCP stack, so @verdict is NF_DROP unless the
+ * payload is delivered. That consumes @skb and turns the verdict to NF_STOLEN,
+ * and @view's header pointers are invalid afterwards.
  */
 struct phantun_pre_routing_ctx {
+    const struct nf_hook_state *state;
     struct net *net;
-    struct net_device *in_dev;
     struct pht_flow_table *flows;
-    const struct sk_buff *skb;
+    struct sk_buff *skb;
     struct pht_l4_view view;
     struct pht_endpoint_pair ep;
     struct pht_tx_meta tx_meta;
+    unsigned int verdict;
 };
 
 /* Half-open and control-packet slow paths need a snapshot. Established ACK/data
@@ -1275,10 +1193,19 @@ static void phantun_pre_routing_send_rstack(const struct phantun_pre_routing_ctx
         pht_pr_warn_rl("failed to emit RST|ACK for %s: %d\n", what, ret);
 }
 
+static void phantun_pre_routing_deliver_udp(struct phantun_pre_routing_ctx *ctx) {
+    ctx->verdict = NF_STOLEN;
+    if (pht_deliver_fake_tcp_payload(ctx->skb, &ctx->ep, &ctx->view, ctx->state,
+                                     ctx->flows->reinject_mark)) {
+        pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
+        pht_stats_inc(PHT_STAT_UDP_REINJECT_FAILED_DROPPED);
+    }
+}
+
 /* Execute a committed RX decision without holding flow->lock. A concurrent
  * sender can make the immediate application-data ACK unnecessary.
  */
-static void phantun_pre_routing_finish_rx(const struct phantun_pre_routing_ctx *ctx,
+static void phantun_pre_routing_finish_rx(struct phantun_pre_routing_ctx *ctx,
                                           struct pht_flow *flow,
                                           const struct phantun_rx_action *action,
                                           const char *what) {
@@ -1294,12 +1221,22 @@ static void phantun_pre_routing_finish_rx(const struct phantun_pre_routing_ctx *
         return;
     case PHT_RX_REJECT_OVERSIZED:
         pht_stats_inc(PHT_STAT_OVERSIZED_PAYLOADS_DROPPED);
+        phantun_account_tcp_protocol_rejected();
+        phantun_send_rstack(ctx->net, &ctx->ep, &ctx->view, &ctx->tx_meta);
         ret = -EMSGSIZE;
         break;
     case PHT_RX_DELIVER:
-        ret = phantun_finalize_established_rx(flow, &ctx->ep, ctx->skb, &ctx->view, ctx->net,
-                                              ctx->in_dev, action, &ctx->tx_meta);
-        if (!ret)
+        if (action->reinject_payload)
+            phantun_pre_routing_deliver_udp(ctx);
+        /* The one suppressed hint still requires a prompt pure ACK; recent
+         * application output must not suppress this control acknowledgement.
+         */
+        if (action->reinject_payload && phantun_should_suppress_idle_ack(flow)) {
+            pht_stats_inc(PHT_STAT_IDLE_ACKS_SUPPRESSED);
+            return;
+        }
+        ret = pht_flow_send_control(flow, PHT_CONTROL_IDLE_ACK, &ctx->tx_meta);
+        if (!ret || phantun_io_error_is_transient(ret))
             return;
         break;
     default:
@@ -1307,18 +1244,14 @@ static void phantun_pre_routing_finish_rx(const struct phantun_pre_routing_ctx *
     }
 
     pht_pr_warn_rl("failed to process %s: %d\n", what, ret);
-    if (ret == -EMSGSIZE) {
-        phantun_account_tcp_protocol_rejected();
-        phantun_send_rstack(ctx->net, &ctx->ep, &ctx->view, &ctx->tx_meta);
-    }
     pht_flow_retire(flow);
 }
 
 /* The winning responder completion has already classified its opening shaping
  * slot. Only commit payload progress here, not the ordinary ACK/replay policy.
  */
-static void phantun_pre_routing_deliver(const struct phantun_pre_routing_ctx *ctx,
-                                        struct pht_flow *flow, bool reinject, const char *what) {
+static void phantun_pre_routing_deliver(struct phantun_pre_routing_ctx *ctx, struct pht_flow *flow,
+                                        bool reinject, const char *what) {
     struct phantun_rx_action action = {.kind = PHT_RX_DONE};
 
     spin_lock_bh(&flow->lock);
@@ -1599,8 +1532,7 @@ static bool phantun_prepare_established_data_locked(struct pht_flow *flow,
  * Neither a response ACK nor another client datagram is required.
  */
 static void
-phantun_pre_routing_complete_responder(const struct phantun_pre_routing_ctx *ctx,
-                                       struct pht_flow *flow,
+phantun_pre_routing_complete_responder(struct phantun_pre_routing_ctx *ctx, struct pht_flow *flow,
                                        const struct phantun_pre_routing_snapshot *snap) {
     struct pht_flow_handshake_complete_args complete_args = {
         .expected_state = PHT_FLOW_STATE_SYN_RCVD,
@@ -1668,8 +1600,7 @@ phantun_pre_routing_complete_responder(const struct phantun_pre_routing_ctx *ctx
 /* Responder half-open state: duplicate SYN retransmits SYN|ACK, and only
  * the exact final ACK can complete the handshake.
  */
-static void phantun_pre_routing_syn_rcvd(const struct phantun_pre_routing_ctx *ctx,
-                                         struct pht_flow *flow,
+static void phantun_pre_routing_syn_rcvd(struct phantun_pre_routing_ctx *ctx, struct pht_flow *flow,
                                          const struct phantun_pre_routing_snapshot *snap) {
     const struct pht_l4_view *view = &ctx->view;
     int ret;
@@ -1763,7 +1694,7 @@ static void phantun_pre_routing_established_syn(const struct phantun_pre_routing
 /* Classify an owned packet against the flow hashed on its tuple. @flow is
  * borrowed; the hook drops the lookup reference.
  */
-static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *ctx,
+static void phantun_pre_routing_dispatch(struct phantun_pre_routing_ctx *ctx,
                                          struct pht_flow *flow) {
     struct phantun_pre_routing_snapshot snap;
     struct phantun_rx_action action;
@@ -1832,6 +1763,59 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
     }
 }
 
+/* Run one owned fake-TCP packet through the state machine. */
+static unsigned int phantun_pre_routing_packet(struct phantun_pre_routing_ctx *ctx) {
+    struct pht_flow *flow;
+
+    ctx->verdict = NF_DROP;
+    if (phantun_validate_tcp_checksums(ctx->skb, &ctx->view))
+        return NF_DROP;
+
+    /* Handlers borrow the lookup reference. */
+    flow = pht_flow_lookup(ctx->flows, &ctx->ep);
+    if (flow) {
+        phantun_pre_routing_dispatch(ctx, flow);
+        pht_flow_put(flow);
+    } else {
+        phantun_pre_routing_unknown_tuple(ctx, NULL);
+    }
+    return ctx->verdict;
+}
+
+/* GRO can merge multiple fake-TCP packets into one skb before PRE_ROUTING.
+ * Our translator relies on per-packet boundaries, so segment managed TCP GSO
+ * skbs back into individual packets before running the state machine. They share
+ * the endpoints and the reply metadata, which GRO requires to be equal.
+ */
+static unsigned int phantun_pre_routing_segment_gso(struct phantun_pre_routing_ctx *ctx) {
+    netdev_features_t features = NETIF_F_SG | NETIF_F_IP_CSUM;
+    struct sk_buff *segs;
+    struct sk_buff *seg;
+    struct sk_buff *next;
+    long err;
+
+    if (ctx->state->pf == NFPROTO_IPV6)
+        features = NETIF_F_SG | NETIF_F_IPV6_CSUM;
+
+    segs = SKB_GSO_SEGMENT_COMPAT(ctx->skb, features, false);
+    if (IS_ERR_OR_NULL(segs)) {
+        err = IS_ERR(segs) ? PTR_ERR(segs) : -EINVAL;
+        pht_pr_warn_rl("failed to segment inbound TCP GRO skb: %ld\n", err);
+        return NF_DROP;
+    }
+
+    consume_skb(ctx->skb);
+    skb_list_walk_safe(segs, seg, next) {
+        skb_mark_not_on_list(seg);
+        ctx->skb = seg;
+        if (phantun_parse_transport(ctx->state->pf, seg, &ctx->view) ||
+            phantun_pre_routing_packet(ctx) != NF_STOLEN)
+            kfree_skb(seg);
+    }
+
+    return NF_STOLEN;
+}
+
 /* Parse ingress once, then enforce raw-UDP ownership or process fake TCP
  * before the real transport stack sees it. A private mark exempts UDP only;
  * an externally marked TCP packet must still pass fake-TCP validation.
@@ -1839,10 +1823,7 @@ static void phantun_pre_routing_dispatch(const struct phantun_pre_routing_ctx *c
 unsigned int phantun_pre_routing(void *priv, struct sk_buff *skb,
                                  const struct nf_hook_state *state) {
     struct phantun_pre_routing_ctx ctx;
-    struct pht_flow *flow;
-    unsigned int verdict;
     bool reinjected;
-    int ret;
 
     if (!state || !skb)
         return NF_ACCEPT;
@@ -1860,20 +1841,7 @@ unsigned int phantun_pre_routing(void *priv, struct sk_buff *skb,
     if (phantun_pre_routing_uses_loopback_dev(skb, state))
         return NF_ACCEPT;
 
-    /* Netfilter selected the family before invoking this hook; do not infer
-     * it again from skb metadata or probe an unrelated IP parser.
-     */
-    switch (state->pf) {
-    case NFPROTO_IPV4:
-        ret = pht_parse_ipv4_transport(skb, &ctx.view);
-        break;
-    case NFPROTO_IPV6:
-        ret = pht_parse_ipv6_transport(skb, &ctx.view);
-        break;
-    default:
-        return NF_ACCEPT;
-    }
-    if (ret)
+    if (phantun_parse_transport(state->pf, skb, &ctx.view))
         return NF_ACCEPT;
     if (!phantun_family_enabled(ctx.view.family))
         return NF_ACCEPT;
@@ -1891,40 +1859,24 @@ unsigned int phantun_pre_routing(void *priv, struct sk_buff *skb,
     if (ctx.view.protocol == IPPROTO_UDP)
         return phantun_pre_routing_udp_drop(skb, &ctx.ep);
 
+    ctx.state = state;
     ctx.net = state->net;
-    ctx.in_dev = state->in ? state->in : skb->dev;
     ctx.skb = skb;
-    phantun_fill_endpoint_scope_ifindex(&ctx.ep, ctx.in_dev);
+    phantun_fill_endpoint_scope_ifindex(&ctx.ep, state->in);
     phantun_tx_meta_from_view(skb, &ctx.view, false, &ctx.tx_meta);
     if (phantun_endpoint_uses_unsupported_addr(&ctx.ep)) {
         pht_pr_warn_rl("rejecting inbound fake-TCP with unsupported endpoint address\n");
         return NF_DROP;
     }
 
-    /* From here the packet is owned and cannot resume normal IPv6 extension
-     * processing. Supply the TCP offset expected by segmentation helpers.
-     */
-    skb_set_transport_header(skb, ctx.view.ip_hdr_len);
-    verdict = phantun_pre_routing_segment_gso(priv, skb, state);
-    if (verdict != NF_ACCEPT)
-        return verdict;
-
-    ret = phantun_validate_tcp_checksums(skb, &ctx.view);
-    if (ret)
-        return NF_DROP;
-
-    /* Owned fake TCP never reaches the TCP stack: payload leaves as a freshly
-     * built UDP skb, so every path from here drops the original. Handlers
-     * borrow the lookup reference.
-     */
-    flow = pht_flow_lookup(ctx.flows, &ctx.ep);
-    if (flow) {
-        phantun_pre_routing_dispatch(&ctx, flow);
-        pht_flow_put(flow);
-    } else {
-        phantun_pre_routing_unknown_tuple(&ctx, NULL);
+    if (skb_is_gso(skb) && skb_is_gso_tcp(skb)) {
+        /* From here the packet is owned and cannot resume normal IPv6 extension
+         * processing. Supply the TCP offset expected by segmentation helpers.
+         */
+        skb_set_transport_header(skb, ctx.view.ip_hdr_len);
+        return phantun_pre_routing_segment_gso(&ctx);
     }
-    return NF_DROP;
+    return phantun_pre_routing_packet(&ctx);
 }
 
 static int __init phantun_init(void) {

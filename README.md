@@ -416,7 +416,7 @@ sudo modprobe phantun
 | Topic | What changes here |
 |---|---|
 | **No TUN plumbing** | Do not copy Phantun's TUN DNAT/SNAT/masquerade setup into this project. |
-| **Conntrack** | Original UDP conntrack state supports stateful firewall handling of reinjected replies, not ordinary UDP NAT traversal; see [Conntrack and NAT](#conntrack-and-nat). |
+| **Conntrack** | Original UDP conntrack state supports stateful firewall handling of translated replies, not ordinary UDP NAT traversal; see [Conntrack and NAT](#conntrack-and-nat). |
 | **Loopback** | Loopback traffic is still left alone by the data path, so default local Phantun-on-loopback setups can coexist. Only an effective `reserved_local_ports` wildcard bind in pure local-only mode blocks loopback listeners on the same port in a selected namespace; ignored or failed reservations do not. |
 | **MTU** | Fake TCP adds 12 bytes relative to UDP. Fixed outbound payload caps apply even on jumbo paths; see [Payload size and path MTU](#payload-size-and-path-mtu). |
 | **Handshake buffering** | During handshake, the module queues at most **one** outbound UDP packet per flow; later packets may be dropped and must rely on normal app retransmission. |
@@ -433,7 +433,7 @@ SNAT/MASQUERADE hooks; those rules do not rewrite the managed outbound UDP.
 
 Generated fake TCP is explicitly conntrack-untracked, and owned inbound fake
 TCP is intercepted before normal ingress conntrack/NAT. Do not expect ordinary
-conntrack-based NAT on the Phantun host to translate that carrier. Reinjected
+conntrack-based NAT on the Phantun host to translate that carrier. Decapsulated
 UDP still traverses later ingress conntrack and firewall hooks.
 
 This is distinct from NAT performed by another device on the network path.
@@ -468,7 +468,7 @@ never sends that much itself. A larger one resets the flow and counts in
 
 ### IPv4 reverse-path filtering
 
-Decapsulated UDP is reinjected on the fake-TCP ingress interface. On a policy-routed WireGuard client, strict IPv4 reverse-path filtering (`rp_filter=1`) drops it when the peer's reverse route selects the WireGuard interface instead of the physical underlay. IPv6 has no kernel `rp_filter` equivalent, although firewall-based reverse-path checks can impose the same constraint.
+Decapsulated UDP is received on the fake-TCP ingress interface. On a policy-routed WireGuard client, strict IPv4 reverse-path filtering (`rp_filter=1`) drops it when the peer's reverse route selects the WireGuard interface instead of the physical underlay. IPv6 has no kernel `rp_filter` equivalent, although firewall-based reverse-path checks can impose the same constraint.
 
 Use one of these methods:
 
@@ -493,11 +493,19 @@ phantun does not modify `rp_filter`; source-validation policy remains under oper
 
 ### Reinjection and packet marks
 
-Decapsulated UDP temporarily uses one random per-network-namespace `skb->mark`
-value with its high bit set. Phantun clears any exact matching ingress mark
-before loopback or protocol dispatch, including on externally marked packets.
-Only UDP receives the reinjection exemption from selector-owned raw-UDP
-dropping; TCP still undergoes normal ownership and fake-TCP validation.
+Phantun turns an inbound fake-TCP packet into UDP in its `PRE_ROUTING` hook at
+priority `-399`, and then runs the `PRE_ROUTING` hooks again for the datagram.
+`tcpdump`, tc `ingress` and nftables `ingress` see only the TCP packet. Conntrack
+and all later hooks see only the datagram. Behind `br_netfilter`, IPsec transport
+mode or SRv6, the datagram is received a second time from the device and visible
+everywhere.
+
+On that second pass, decapsulated UDP temporarily uses one random
+per-network-namespace `skb->mark` value with its high bit set. Phantun clears any
+exact matching ingress mark before loopback or protocol dispatch, including on
+externally marked packets. Only UDP receives the reinjection exemption from
+selector-owned raw-UDP dropping; TCP still undergoes normal ownership and fake-TCP
+validation.
 
 An externally applied matching UDP mark also receives that exemption: the hook
 cannot distinguish it from genuine reinjection. Avoid treating this cookie as
@@ -572,11 +580,11 @@ can increment both an aggregate and a more specific reason counter:
 | `route_cache_hits` | Established fake-TCP payload sends that reused the per-flow dst cache after `dst_check()` accepted it. |
 | `route_cache_misses` | Established fake-TCP payload sends that needed a fresh route lookup because no matching valid cached dst was available. |
 | `udp_packets_queued` | Selected outbound UDP packets accepted into a flow's one-skb queue. Queue-full drops are counted separately. |
-| `udp_packets_dropped` | Aggregate UDP datagrams consumed by the module and not successfully queued, translated, or reinjected. |
+| `udp_packets_dropped` | Aggregate UDP datagrams consumed by the module and not successfully queued, translated, or delivered. |
 | `udp_queue_full_dropped` | Selected outbound UDP dropped because the flow's one-skb queue was already occupied. Also increments `udp_packets_dropped`. |
 | `udp_raw_inbound_dropped` | Selector-owned raw inbound UDP intentionally dropped in `PRE_ROUTING` to avoid raw and translated duplicate delivery. Also increments `udp_packets_dropped`. |
 | `udp_translation_failed_dropped` | Selected outbound UDP consumed after local translation/open/send plumbing failed. Also increments `udp_packets_dropped`; half-open admission-limit rejects are counted by `half_open_rejected` instead. |
-| `udp_reinject_failed_dropped` | Inbound fake-TCP payloads dropped because local UDP reinjection failed under transient pressure. Also increments `udp_packets_dropped`. |
+| `udp_reinject_failed_dropped` | Inbound fake-TCP payloads dropped because the packet could not be translated for lack of memory or, if it has to be [received a second time](#reinjection-and-packet-marks), because the receive backlog was full. Also increments `udp_packets_dropped`. |
 | **Fake-TCP rejection and validation** | |
 | `tcp_protocol_rejected` | Aggregate owned fake-TCP packets rejected as invalid for the current protocol/state-machine context. Check narrower counters below for common reasons. |
 | `tcp_misaligned_syn_rejected` | Owned bare SYNs rejected because `seq % 4095 != 0`. Also increments `tcp_protocol_rejected`. |

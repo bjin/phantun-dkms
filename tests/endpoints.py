@@ -143,6 +143,26 @@ class RawPeer:
         self.send(flags, payload)
         self.seq = (self.seq + len(payload)) & wire.U32
 
+    def send_batch(self, *payloads):
+        """Send in-sequence application data as one GSO skb, like GRO makes them of single segments.
+
+        All payloads but the last must have the same size, and the last may be shorter.
+        The kernel takes no injected GSO frame with less than 8 bytes per segment.
+        """
+        payloads = [as_bytes(payload) for payload in payloads]
+        size = len(payloads[0])
+        assert size >= 8
+        assert all(len(payload) == size for payload in payloads[:-1]) and 0 < len(payloads[-1]) <= size
+        frame = self.build("ack", b"".join(payloads), partial_tcp_checksum=True)
+        self.agent.call(
+            "tap_send_gso",
+            ns=self.local.namespace,
+            device=self.local.device,
+            frame=frame.decode("latin-1"),
+            gso_size=size,
+        )
+        self.seq = (self.seq + sum(map(len, payloads))) & wire.U32
+
     # Receiving
 
     def _receive(self, timeout):
@@ -207,8 +227,8 @@ class RawPeer:
     def barrier(self, timeout=10):
         """Return once the module has handled everything this peer sent so far.
 
-        The agent stays on one CPU. Its frames, their replies and reinjected UDP
-        pass through that CPU's softirq backlog in FIFO order, so whatever an
+        The agent stays on one CPU. Its frames, their replies and any reinjected
+        UDP pass through that CPU's softirq backlog in FIFO order, so whatever an
         earlier frame caused has arrived when the kernel answers a later ping.
         This does not hold for output from timers, or across a netem qdisc.
         """

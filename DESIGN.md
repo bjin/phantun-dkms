@@ -153,7 +153,7 @@ The hard part is not filtering. It is full stateful translation:
 - originate fake-TCP packets
 - intercept inbound fake TCP before the real TCP stack sees it
 - decapsulate payload back to UDP
-- reinject for local delivery
+- hand it on for local delivery
 - manage timers, retries, liveness, conflict resolution, and teardown
 
 That fits netfilter plus direct `sk_buff` ownership better than eBPF, xtables-target core logic, or pretending the protocol is normal TCP.
@@ -278,7 +278,7 @@ Reason:
 - selector-matched traffic must have one owner
 - allowing both raw UDP delivery and translated fake-TCP delivery would create ambiguous mixed delivery
 - forwarded UDP is not translator-owned traffic and must continue through the normal routing path
-- reinjected translated UDP re-enters `PRE_ROUTING` with a namespace-private mark that exempts it from raw-UDP dropping
+- translated UDP (8.4) re-enters `PRE_ROUTING` with a namespace-private mark that exempts it from raw-UDP dropping
 
 ## 5. Flow identity and conflict handling
 
@@ -711,12 +711,12 @@ Behavior:
 - original UDP skb is stolen from the stack
 
 Early confirmation preserves the original UDP conntrack identity for stateful
-firewall handling of reinjected replies; it does not provide ordinary UDP NAT
+firewall handling of translated replies; it does not provide ordinary UDP NAT
 traversal. The stolen packet never reaches later `LOCAL_OUT` DNAT or
 `POST_ROUTING` SNAT/MASQUERADE hooks. Generated fake TCP is untracked, and owned
 inbound fake TCP is consumed before carrier conntrack/NAT, so ordinary
 conntrack-based host NAT must not be assumed to translate the carrier either.
-Reinjected UDP still traverses later ingress conntrack/filter processing. NAT
+Decapsulated UDP still traverses later ingress conntrack/filter processing. NAT
 performed elsewhere on the path is a separate deployment concern.
 
 Outbound translation caps generated fake-TCP IP packets at 1500 bytes, allowing
@@ -727,8 +727,8 @@ consumed/dropped without a size error or PMTU feedback to the original UDP
 socket, incrementing both `oversized_payloads_dropped` and `udp_packets_dropped`.
 The limit applies per datagram after UDP GSO segmentation.
 
-Inbound, the cap is the largest datagram that can be reinjected as a 1500-byte
-IP packet with a UDP header: 1472 bytes over IPv4 or 1452 over IPv6. An
+Inbound, the cap is the largest datagram that fits a 1500-byte IP packet with a
+UDP header: 1472 bytes over IPv4 or 1452 over IPv6. An
 `ESTABLISHED` packet or a final `ACK` with a larger payload is answered with
 `RST|ACK`, destroys the flow, and increments `oversized_payloads_dropped`.
 
@@ -782,28 +782,34 @@ UDP packet is indistinguishable from reinjection and also bypasses raw-UDP
 dropping. Randomization avoids common low marks but does not eliminate
 collisions or provide an authenticated exemption.
 
-### 8.4 Decapsulated UDP reinjection
+### 8.4 Decapsulated UDP delivery
 
-For inbound established fake-TCP data:
+Inbound established fake-TCP data is translated in place, once its TCP checksum is verified:
 
-- build a new UDP skb using the oriented tuple
-- preserve original UDP source/destination IPs and ports
-- fuse copying and checksum accumulation for head-contiguous payloads; for fragmented skbs, use a checked copy followed by one contiguous checksum to avoid per-fragment checksum folding
-- complete the checksum by adding the UDP header and family-specific pseudo-header to the payload sum
-- retain a complete nonzero UDP checksum (`CSUM_MANGLED_0` for a computed zero) and mark the manufactured skb `CHECKSUM_UNNECESSARY`
-- inject through the original ingress device with `netif_rx()` so receive processing uses that device's network namespace
-- require the original ingress device namespace to match the netfilter hook namespace before reinjecting
-- mark reinjected UDP so the UDP branch of the ingress dispatcher exempts the manufactured skb on its second `PRE_ROUTING` pass
+- write a UDP header and a new IP header directly in front of the payload, and move the link-layer header along; the payload itself is neither copied nor read. Segments split off a GSO skb have no link-layer header any more
+- take addresses and ports from the oriented tuple, and nothing from the received IP header; IPv4 options, IPv6 extension headers and link-layer padding are gone
+- derive the UDP checksum from the verified TCP checksum: both cover the same payload and addresses, so only the headers' own words differ. Send a computed zero as `CSUM_MANGLED_0`, and mark the skb `CHECKSUM_UNNECESSARY`
+- if the TCP header carries only a `CHECKSUM_PARTIAL` seed, as after GRO or from a sender on the same machine, write a UDP seed instead. A raw socket can see that seed, as with any other UDP on such a path
+- drop everything that the stack or an earlier hook attached to the TCP packet: mark, priority, conntrack entry, IPsec path, tunnel metadata, socket. It must not classify the datagram
+- copy the headers first if a packet capture shares the skb's data
+
+The hook then calls the `PRE_ROUTING` hooks and the interrupted receive function again for the datagram, with the private mark that exempts it from raw-UDP dropping, and returns `NF_STOLEN`. Taps, tc and nftables `ingress` hooks see only the TCP packet; `PRE_ROUTING` hooks with a priority below `-399` see the TCP packet and then the datagram; conntrack and all later hooks see only the datagram.
+
+The datagram is delivered before the hook returns, so a flow keeps its order. The alternatives would not keep it:
+
+- `NF_ACCEPT` is only possible for the skb that netfilter passed to the hook, not for segments split off a GSO skb, and list receive delivers accepted packets only after it has run the hooks for the whole list
+- `netif_rx()` puts datagrams behind packets that are already queued
+
+Some callers of the hook cannot be resumed: `br_netfilter` would continue to bridge the original frame, VRF continues with the skb that it passed in, and a caller that has already attached a route, such as SRv6 decapsulation or IPsec transport mode, may need it. Their datagrams are received again from the device with `netif_rx()`. As all packets of such a path take this way, they stay in order as well. The CPU's receive backlog can refuse them; that counts in `udp_reinject_failed_dropped` and leaves the flow alone.
 
 Result:
 
 - local UDP sockets, including kernel WireGuard and `wireguard-go`, receive data as normal UDP
 - later inbound firewall and delivery hooks still run in the same netns as the intercepted fake-TCP packet
-- translated UDP avoids raw-UDP dropping because the ingress dispatcher consumes its reinjection mark
 
 #### IPv4 reverse-path filtering
 
-Reinjected UDP retains the fake-TCP packet's ingress device. With strict IPv4 `rp_filter=1`, policy routing may resolve the UDP peer through a tunnel instead of that ingress device and drop the packet before local delivery. IPv6 has no kernel `rp_filter` equivalent, although firewall-based reverse-path checks can impose the same constraint.
+Decapsulated UDP retains the fake-TCP packet's ingress device. With strict IPv4 `rp_filter=1`, policy routing may resolve the UDP peer through a tunnel instead of that ingress device and drop the packet before local delivery. IPv6 has no kernel `rp_filter` equivalent, although firewall-based reverse-path checks can impose the same constraint.
 
 The module does not change host source-validation policy; deployments must use loose RPF or an explicit WireGuard peer rule.
 
@@ -843,7 +849,7 @@ A flow stores only `local_tx_meta`: the last known local outbound UDP transmit p
 - keepalive `ACK`s
 - local liveness / teardown control packets such as best-effort `RST`
 
-`local_tx_meta` is used only for outbound generated fake-TCP packets. It must not be updated from inbound fake-TCP packets and must not affect inbound UDP reinjection. Decapsulated UDP uses its own receive-path skb and only the private mark needed to bypass the ingress dispatcher's raw-UDP drop branch.
+`local_tx_meta` is used only for outbound generated fake-TCP packets. It must not be updated from inbound fake-TCP packets and must not affect decapsulated UDP, which starts out with no priority or conntrack entry, and only with the private mark that bypasses the ingress dispatcher's raw-UDP drop branch.
 
 ## 9. Best-effort local flow invalidation
 

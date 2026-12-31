@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Copyright (C) 2026 Bin Jin. All Rights Reserved.
+#include <linux/bottom_half.h>
 #include <linux/errno.h>
 #include <linux/gfp.h>
 #include <linux/if_ether.h>
+#include <linux/if_vlan.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter_bridge.h>
 #include <linux/skbuff.h>
 #include <linux/string.h>
 #include <linux/tcp.h>
@@ -13,6 +17,7 @@
 #include <linux/uidgid.h>
 
 #include <net/dst.h>
+#include <net/dst_metadata.h>
 #include <net/ip.h>
 #include <net/route.h>
 #include <net/tcp.h>
@@ -507,12 +512,46 @@ static unsigned int pht_ip_hdr_len(u8 family) {
     return family == AF_INET6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
 }
 
+/* Write the complete IP header of a generated or translated packet, whose
+ * network header offset is already set. Any family other than AF_INET6 is laid
+ * out as IPv4.
+ */
+static void pht_write_ip_header(struct sk_buff *skb, u8 protocol, const struct pht_addr *saddr,
+                                const struct pht_addr *daddr, unsigned int l4_len) {
+    struct iphdr *iph;
+
+    if (saddr->family == AF_INET6) {
+        struct ipv6hdr *ip6h = ipv6_hdr(skb);
+
+        skb->protocol = htons(ETH_P_IPV6);
+        memset(ip6h, 0, sizeof(*ip6h));
+        ip6h->version = 6;
+        ip6h->payload_len = htons(l4_len);
+        ip6h->nexthdr = protocol;
+        ip6h->hop_limit = PHT_V6_DEFAULT_HOP_LIMIT;
+        ip6h->saddr = saddr->v6;
+        ip6h->daddr = daddr->v6;
+        return;
+    }
+
+    iph = ip_hdr(skb);
+    skb->protocol = htons(ETH_P_IP);
+    memset(iph, 0, sizeof(*iph));
+    iph->version = 4;
+    iph->ihl = sizeof(*iph) / 4;
+    iph->ttl = PHT_V4_DEFAULT_TTL;
+    iph->protocol = protocol;
+    iph->frag_off = htons(IP_DF);
+    iph->tot_len = htons(sizeof(*iph) + l4_len);
+    iph->saddr = saddr->v4;
+    iph->daddr = daddr->v4;
+    ip_send_check(iph);
+}
+
 /* Allocate a generated packet with a completed IP header and a zero-filled L4
  * header. The region at @payload is uninitialized: the caller must write
- * exactly payload_len bytes there before checksum completion.
- *
- * Any family other than AF_INET6 is laid out as IPv4, so callers must first
- * reject unsupported families, for which the payload limits return zero.
+ * exactly payload_len bytes there before checksum completion. Callers must
+ * first reject unsupported families, for which the payload limits return zero.
  */
 static struct sk_buff *pht_alloc_ip_skb(u8 protocol, const struct pht_addr *saddr,
                                         const struct pht_addr *daddr, unsigned int l4_hdr_len,
@@ -535,34 +574,10 @@ static struct sk_buff *pht_alloc_ip_skb(u8 protocol, const struct pht_addr *sadd
     skb_reset_mac_header(skb);
     skb_reset_network_header(skb);
     skb_put(skb, ip_hdr_len + l4_len);
-    memset(skb->data, 0, ip_hdr_len + l4_hdr_len);
     skb_set_transport_header(skb, ip_hdr_len);
     skb->ip_summed = CHECKSUM_NONE;
-
-    if (saddr->family == AF_INET6) {
-        struct ipv6hdr *ip6h = ipv6_hdr(skb);
-
-        skb->protocol = htons(ETH_P_IPV6);
-        ip6h->version = 6;
-        ip6h->payload_len = htons(l4_len);
-        ip6h->nexthdr = protocol;
-        ip6h->hop_limit = PHT_V6_DEFAULT_HOP_LIMIT;
-        ip6h->saddr = saddr->v6;
-        ip6h->daddr = daddr->v6;
-    } else {
-        struct iphdr *iph = ip_hdr(skb);
-
-        skb->protocol = htons(ETH_P_IP);
-        iph->version = 4;
-        iph->ihl = sizeof(*iph) / 4;
-        iph->ttl = PHT_V4_DEFAULT_TTL;
-        iph->protocol = protocol;
-        iph->frag_off = htons(IP_DF);
-        iph->tot_len = htons(ip_hdr_len + l4_len);
-        iph->saddr = saddr->v4;
-        iph->daddr = daddr->v4;
-        ip_send_check(iph);
-    }
+    pht_write_ip_header(skb, protocol, saddr, daddr, l4_len);
+    memset(skb_transport_header(skb), 0, l4_hdr_len);
 
     *payload = skb_transport_header(skb) + l4_hdr_len;
     return skb;
@@ -623,12 +638,14 @@ static struct sk_buff *pht_build_fake_tcp_uninit(const struct pht_endpoint_pair 
     return skb;
 }
 
-/* Leave the TCP checksum to the device or the stack's software fallback. */
-static void pht_fake_tcp_complete_skb(struct sk_buff *skb) {
-    tcp_hdr(skb)->check = ~pht_pseudo_header_csum(skb, IPPROTO_TCP, 0);
+/* Leave the checksum at @check in the L4 header to the device or the stack's
+ * software fallback.
+ */
+static void pht_set_partial_csum(struct sk_buff *skb, u8 protocol, __sum16 *check) {
+    *check = ~pht_pseudo_header_csum(skb, protocol, 0);
     skb->ip_summed = CHECKSUM_PARTIAL;
     skb->csum_start = skb_transport_header(skb) - skb->head;
-    skb->csum_offset = offsetof(struct tcphdr, check);
+    skb->csum_offset = (unsigned char *)check - skb_transport_header(skb);
 }
 
 /* Consumes @skb. */
@@ -677,7 +694,7 @@ int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 s
 
     if (payload_len)
         memcpy(skb_payload, payload, payload_len);
-    pht_fake_tcp_complete_skb(skb);
+    pht_set_partial_csum(skb, IPPROTO_TCP, &tcp_hdr(skb)->check);
     return pht_tx_fake_tcp(net, skb, ep, meta, out_ifindex);
 }
 
@@ -710,7 +727,7 @@ int pht_prepare_fake_tcp_ack_payload_from_skb(const struct pht_endpoint_pair *ep
     if (payload_len)
         ret = skb_copy_bits(src, payload_offset, payload, (int)payload_len);
     if (!ret) {
-        pht_fake_tcp_complete_skb(skb);
+        pht_set_partial_csum(skb, IPPROTO_TCP, &tcp_hdr(skb)->check);
         ret = pht_tx_apply_fake_tcp_meta(skb, ep->local_addr.family, meta);
     }
     if (ret) {
@@ -722,117 +739,145 @@ int pht_prepare_fake_tcp_ack_payload_from_skb(const struct pht_endpoint_pair *ep
     return 0;
 }
 
-/* Build UDP from the remote to the local endpoint. The payload region is
- * uninitialized; see pht_alloc_ip_skb().
+/* Turn a fake-TCP packet with a verified checksum into the UDP datagram it
+ * carries. The payload stays where it is: a UDP header and a new IP header go
+ * directly in front of it, and the link-layer header follows them.
+ *
+ * The result has to pass for a newly received datagram, so nothing that the
+ * stack or an earlier hook attached to the TCP packet may stay: its mark,
+ * conntrack entry, IPsec path, tunnel metadata or socket would classify the
+ * datagram. skb->hash may, as it still selects one value per flow.
+ *
+ * @view describes @skb on entry, and its header pointers are invalid on return.
  */
-static struct sk_buff *pht_build_udp_uninit(const struct pht_endpoint_pair *ep, size_t payload_len,
-                                            void **payload) {
-    struct sk_buff *skb;
+static int pht_fake_tcp_to_udp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
+                               const struct pht_l4_view *view) {
+    const unsigned int ip_hdr_len = pht_ip_hdr_len(view->family);
+    const unsigned int tcp_len = view->l4_hdr_len + view->payload_len;
+    const unsigned int udp_len = sizeof(struct udphdr) + view->payload_len;
+    const unsigned int shift = view->payload_offset - sizeof(struct udphdr) - ip_hdr_len;
+    const bool partial = skb->ip_summed == CHECKSUM_PARTIAL;
     struct udphdr *uh;
+    __wsum csum = 0;
 
-    skb = pht_alloc_ip_skb(IPPROTO_UDP, &ep->remote_addr, &ep->local_addr, sizeof(*uh), payload_len,
-                           payload);
-    if (!skb)
-        return NULL;
+    if (pskb_trim(skb, view->payload_offset + view->payload_len) ||
+        skb_ensure_writable(skb, view->payload_offset))
+        return -ENOMEM;
+
+    /* A verified TCP segment and its pseudo-header sum up to zero. The negated
+     * sum of all but the payload and the addresses is therefore the sum of just
+     * these, which is what the UDP checksum needs of them.
+     */
+    if (!partial)
+        csum = ~csum_partial(skb->data + view->ip_hdr_len, view->l4_hdr_len,
+                             csum_tcpudp_nofold(0, 0, tcp_len, IPPROTO_TCP, 0));
+
+    if (skb_mac_header_was_set(skb)) {
+        memmove(skb_mac_header(skb) + shift, skb_mac_header(skb), -skb_mac_offset(skb));
+        skb->mac_header += shift;
+    }
+    __skb_pull(skb, shift);
+    skb_reset_network_header(skb);
+    skb_set_transport_header(skb, ip_hdr_len);
+    pht_write_ip_header(skb, IPPROTO_UDP, &ep->remote_addr, &ep->local_addr, udp_len);
 
     uh = udp_hdr(skb);
     uh->source = ep->remote_port;
     uh->dest = ep->local_port;
-    uh->len = htons(sizeof(*uh) + payload_len);
-    return skb;
-}
-
-/* Add the header and pseudo-header to a checksum of the already-written
- * payload, relative to the start of that payload.
- */
-static void pht_udp_complete_skb(struct sk_buff *skb, __wsum payload_csum) {
-    struct udphdr *uh = udp_hdr(skb);
-
+    uh->len = htons(udp_len);
     uh->check = 0;
-    uh->check =
-        pht_pseudo_header_csum(skb, IPPROTO_UDP, csum_partial(uh, sizeof(*uh), payload_csum));
-    if (!uh->check)
-        uh->check = CSUM_MANGLED_0;
-    skb->ip_summed = CHECKSUM_UNNECESSARY;
-}
-
-/* Callers bound payload_len to the family packet budget and require src for
- * nonempty payloads. The checksum is relative to payload start, independent
- * of source offset.
- */
-static int pht_copy_payload_and_csum(const struct sk_buff *src, unsigned int payload_offset,
-                                     size_t payload_len, void *payload, __wsum *payload_csum) {
-    unsigned int head_len;
-    int ret;
-
-    *payload_csum = 0;
-    if (!payload_len)
-        return 0;
-    if (payload_offset > INT_MAX)
-        return -EFAULT;
-
-    /* A head-bounded copy proves both the source range and contiguity, so
-     * these payloads need no general skb traversal.
-     */
-    head_len = skb_headlen(src);
-    if (payload_offset <= head_len && payload_len <= head_len - payload_offset) {
-        *payload_csum =
-            csum_partial_copy_nocheck(src->data + payload_offset, payload, (int)payload_len);
-        return 0;
+    if (partial) {
+        /* GRO and local senders leave only a seed in the TCP header. */
+        pht_set_partial_csum(skb, IPPROTO_UDP, &uh->check);
+    } else {
+        uh->check = csum_fold(
+            csum_partial(uh, sizeof(*uh), csum_tcpudp_nofold(0, 0, udp_len, IPPROTO_UDP, csum)));
+        if (!uh->check)
+            uh->check = CSUM_MANGLED_0;
+        skb->ip_summed = CHECKSUM_UNNECESSARY;
+        skb->csum_level = 0;
     }
-    /* For fragmented sources, one checked copy followed by a contiguous
-     * checksum avoids the per-fragment checksum folding of the fused walker.
-     */
-    ret = skb_copy_bits(src, (int)payload_offset, payload, (int)payload_len);
-    if (ret)
-        return ret;
-    *payload_csum = csum_partial(payload, (int)payload_len, 0);
+
+    skb_orphan(skb);
+    skb_dst_drop(skb);
+    skb_ext_reset(skb);
+    nf_reset_ct(skb);
+    skb->pkt_type = PACKET_HOST;
+    skb->mark = 0;
+    skb->priority = 0;
     return 0;
 }
 
-/* Re-enter through ingress so conntrack and LOCAL_IN firewall policy see the
- * packet exactly as a real receive. The PRE_ROUTING dispatcher clears the
- * table-private reinjection mark and exempts this manufactured UDP skb from
- * raw-UDP dropping. Consumes @skb.
+/* The state that the IP layer sets up before PRE_ROUTING. It may describe IPv4
+ * options or IPv6 extension headers that did not survive the translation.
  */
-static int pht_reinject_udp(struct sk_buff *skb, struct net_device *dev, u32 reinject_mark) {
-    skb->mark = reinject_mark;
-    skb->dev = dev;
-    skb->skb_iif = dev->ifindex;
-    skb->pkt_type = PACKET_HOST;
-
-    return netif_rx(skb) == NET_RX_DROP ? -ENOBUFS : 0;
+static void pht_reset_ip_control_block(struct sk_buff *skb, u8 family) {
+#if IS_ENABLED(CONFIG_IPV6)
+    if (family == AF_INET6) {
+        memset(IP6CB(skb), 0, sizeof(*IP6CB(skb)));
+        IP6CB(skb)->iif = skb->dev->ifindex;
+        IP6CB(skb)->nhoff = offsetof(struct ipv6hdr, nexthdr);
+        return;
+    }
+#endif
+    memset(IPCB(skb), 0, sizeof(*IPCB(skb)));
+    IPCB(skb)->iif = skb->skb_iif;
 }
 
-int pht_reinject_udp_payload_from_skb(struct net_device *dev, const struct pht_endpoint_pair *ep,
-                                      const struct sk_buff *src, unsigned int payload_offset,
-                                      size_t payload_len, u32 reinject_mark) {
-    unsigned int max_payload_len;
-    struct sk_buff *skb;
-    void *payload;
-    __wsum payload_csum;
+/* Whether calling the hook's okfn resumes the interrupted receive. That is so
+ * for the IP receive functions, which route the packet afterwards. br_netfilter
+ * would go on bridging the original frame, and VRF ignores okfn and goes on with
+ * the skb that it passed to the hook. An okfn for packets that already have a
+ * route, such as SRv6 decapsulation, needs that route, but it is not one for the
+ * datagram.
+ */
+static bool pht_can_resume_receive(const struct sk_buff *skb, const struct nf_hook_state *state) {
+#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+    if (nf_bridge_info_exists(skb))
+        return false;
+#endif
+    return !netif_is_l3_master(state->in) && !skb_valid_dst(skb);
+}
+
+/* Deliver the payload of a fake-TCP packet, which has a verified checksum and is
+ * described by @view, as the UDP datagram it carries. Consumes @skb.
+ *
+ * All PRE_ROUTING hooks run again for the datagram, so that conntrack and
+ * firewalls treat it like any other. Our own recognizes the table-private mark,
+ * clears it, and does not drop the datagram as raw UDP.
+ *
+ * This happens before the current hook returns, which keeps the datagrams of a
+ * flow in order. Neither returning NF_ACCEPT nor queueing with netif_rx() would:
+ * segments split off a GSO skb cannot take the first way, and both ways put a
+ * packet behind others that arrived later but take the other one.
+ */
+int pht_deliver_fake_tcp_payload(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
+                                 const struct pht_l4_view *view, const struct nf_hook_state *state,
+                                 u32 reinject_mark) {
+    const bool resume = pht_can_resume_receive(skb, state);
     int ret;
 
-    if (!ep || !dev || !reinject_mark)
-        return -EINVAL;
-    if (payload_len && !src)
-        return -EINVAL;
-    max_payload_len = pht_udp_max_payload_len(ep->local_addr.family);
-    if (!max_payload_len)
-        return -EAFNOSUPPORT;
-    if (payload_len > max_payload_len)
-        return -EMSGSIZE;
-
-    skb = pht_build_udp_uninit(ep, payload_len, &payload);
-    if (!skb)
-        return -ENOMEM;
-
-    ret = pht_copy_payload_and_csum(src, payload_offset, payload_len, payload, &payload_csum);
+    ret = pht_fake_tcp_to_udp(skb, ep, view);
     if (ret) {
         kfree_skb(skb);
         return ret;
     }
 
-    pht_udp_complete_skb(skb, payload_csum);
-    return pht_reinject_udp(skb, dev, reinject_mark);
+    skb->mark = reinject_mark;
+    if (!resume) {
+        /* Start over from the device. The VLAN tag and the queue belong to the
+         * frame that has already been received there.
+         */
+        __vlan_hwaccel_clear_tag(skb);
+        skb_set_queue_mapping(skb, 0);
+        return netif_rx(skb) == NET_RX_DROP ? -ENOBUFS : 0;
+    }
+
+    pht_reset_ip_control_block(skb, view->family);
+    /* An NFQUEUE verdict on an earlier hook calls this one from process context. */
+    local_bh_disable();
+    NF_HOOK(state->pf, NF_INET_PRE_ROUTING, state->net, state->sk, skb, state->in, NULL,
+            state->okfn);
+    local_bh_enable();
+    return 0;
 }

@@ -19,6 +19,7 @@
 
 struct dst_entry;
 struct net;
+struct nf_hook_state;
 #define PHT_MAX_PACKET_LEN 1500U
 #define PHT_V4_DEFAULT_TTL 64
 #define PHT_V4_MAX_TCP_PAYLOAD_LEN                                                                 \
@@ -188,8 +189,8 @@ int pht_validate_ipv6_tcp_checksums(const struct sk_buff *skb, const struct pht_
 int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
                       u8 flags, const void *payload, size_t payload_len,
                       const struct pht_tx_meta *meta, int *out_ifindex);
-int pht_reinject_udp_payload_from_skb(struct net_device *dev, const struct pht_endpoint_pair *ep,
-                                      const struct sk_buff *src, unsigned int payload_offset,
-                                      size_t payload_len, u32 reinject_mark);
+int pht_deliver_fake_tcp_payload(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
+                                 const struct pht_l4_view *view, const struct nf_hook_state *state,
+                                 u32 reinject_mark);
 
 #endif

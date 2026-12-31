@@ -1,6 +1,7 @@
 """Basic UDP <-> fake-TCP translation between namespaces."""
 
 import random
+import socket
 
 import pytest
 
@@ -14,6 +15,8 @@ from helpers import (
     NS_B,
     PORTS_A,
     PORTS_B,
+    VETH_A,
+    VETH_B,
     assert_completed,
     assert_module_stats,
     cleanup_netns_topology,
@@ -25,6 +28,7 @@ from helpers import (
     read_module_stats,
     require_guest_command,
     require_nft_or_skip,
+    run_in_netns,
     run_netns_scenario,
     run_ping_pong,
     spawn_netns_scenario,
@@ -367,3 +371,85 @@ def test_gaps_reordering_and_duplicates_do_not_block_delivery(family_link, vm):
         peer.expect("ack", ack=highest)
     peer.expect_silence()
     assert_module_stats(vm, flows_created=1, flows_current=1, udp_packets_dropped=0, rst_sent=0)
+
+
+def test_received_batch_keeps_datagram_boundaries(family_link, vm):
+    app, peer = family_link()
+    peer.open(4095)
+    batch = [bytes([65 + index]) * 1201 for index in range(9)] + [b"last"]
+    peer.send_batch(*batch)
+    app.expect(*batch)
+    peer.drop_pure_acks()
+
+    app.send("reply")
+    peer.expect("ack", "reply", ack=peer.seq)
+    assert_module_stats(vm, udp_packets_dropped=0, rst_sent=0, flows_created=1)
+
+
+def test_batch_that_completes_the_handshake_delivers_everything(raw_link, vm):
+    app, peer = raw_link()
+    peer.half_open(4095)
+    batch = ["payload-1", "payload-2", "3"]
+    peer.send_batch(*batch)
+    app.expect(*batch)
+    assert_module_stats(vm, flows_established=1, udp_packets_dropped=0, rst_sent=0)
+
+
+def test_payloads_behind_header_options_are_delivered(family_link):
+    """The IP layer parses IPv6 Hop-by-Hop options before the module removes them."""
+    app, peer = family_link()
+    peer.open(4095)
+    for options in ({"padded_header": True}, {"tcp_options": b"\x01" * 12}):
+        payload = f"behind {options}"
+        peer.send("ack", payload, **options)
+        peer.seq += len(payload)
+        app.expect(payload)
+
+
+def test_link_layer_taps_keep_the_received_segment(family_link, vm):
+    """A capture shares the packet's data with the module, which translates it in place."""
+    app, peer = family_link()
+    peer.open(4095)
+    tap = vm.agent.call("tap_open", ns=NS_A, device=VETH_A)
+    frame = peer.build("ack", "captured")
+    peer.transmit([frame])
+    app.expect("captured")
+    captured = [text.encode("latin-1") for _, text in vm.agent.call("tap_recv", id=tap, timeout=5)]
+    assert frame in captured
+
+
+def test_reassembled_segment_is_delivered(raw_link):
+    app, peer = raw_link()
+    peer.open(4095)
+    # The second fragment is too long to be merged into the first one's buffer.
+    payload = "fragmented" * 140
+    segment = peer.build("ack", payload)[len(peer.eth_header) + 20 :]
+    more_fragments, split = 0x2000, 256
+    fragments = [(segment[:split], more_fragments), (segment[split:], split // 8)]
+    peer.transmit(
+        peer.eth_header
+        + wire.build_ip(peer.local.addr, peer.module.addr, socket.IPPROTO_TCP, body, ip_id=7, frag_off=frag_off)
+        for body, frag_off in fragments
+    )
+    app.expect(payload)
+
+
+def test_batches_and_single_packets_stay_in_order(family_link, vm):
+    app, peer = family_link()
+    peer.open(4095)
+    # Hold everything back, so that the module receives it in one softirq.
+    plug = ["tc", "qdisc", "add", "dev", VETH_B, "root", "handle", "1:", "plug"]
+    if run_in_netns(vm, NS_B, plug, check=False).returncode:
+        pytest.skip("the plug qdisc is not available in the guest")
+    peer.send_data("single 1")
+    peer.send_batch("batch 1a", "batch 1b", "batch 1c")
+    peer.send_data("single 2")
+    peer.send_batch("batch 2a", "batch 2b")
+    peer.send_data("single 3")
+    app.expect_nothing()
+    run_in_netns(vm, NS_B, ["tc", "qdisc", "change", *plug[3:], "release_indefinite"])
+    app.expect(
+        *("single 1", "batch 1a", "batch 1b", "batch 1c"),
+        *("single 2", "batch 2a", "batch 2b"),
+        "single 3",
+    )
