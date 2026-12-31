@@ -1079,16 +1079,10 @@ static bool phantun_outbound_destination_is_nonunicast(const struct sk_buff *skb
     return false;
 }
 
-/* LOCAL_OUT owns selector-matched outbound UDP. ESTABLISHED flows send
- * immediately, half-open flows keep only one queued skb, and DEAD flows are
- * reopened from scratch with a guarded ISN.
- */
-unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_hook_state *state) {
+static noinline unsigned int phantun_local_out_translate(void *priv, struct sk_buff *skb,
+                                                         const struct nf_hook_state *state) {
     struct phantun_local_out_ctx ctx;
     int ret;
-
-    if (!state || !skb)
-        return NF_ACCEPT;
 
     ctx.flows = phantun_net_hook_flows(state->net);
     if (!ctx.flows)
@@ -1160,6 +1154,26 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
 
     phantun_local_out_dispatch(&ctx, skb);
     return NF_STOLEN;
+}
+
+/* LOCAL_OUT owns selector-matched outbound UDP. ESTABLISHED flows send
+ * immediately, half-open flows keep only one queued skb, and DEAD flows are
+ * reopened from scratch with a guarded ISN.
+ */
+unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_hook_state *state) {
+    if (!state || !skb)
+        return NF_ACCEPT;
+
+    /* Every packet that the module generates comes by here again. */
+    if (state->pf == NFPROTO_IPV4) {
+        if (skb_headlen(skb) >= sizeof(struct iphdr) && ip_hdr(skb)->protocol == IPPROTO_TCP)
+            return NF_ACCEPT;
+    } else if (skb_headlen(skb) >= sizeof(struct ipv6hdr) &&
+               ipv6_hdr(skb)->nexthdr == IPPROTO_TCP) {
+        return NF_ACCEPT;
+    }
+
+    return phantun_local_out_translate(priv, skb, state);
 }
 
 /* Drop raw UDP sent to an owned tuple. The hook has already exempted

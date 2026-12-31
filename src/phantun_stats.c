@@ -11,7 +11,7 @@
 #include "phantun.h"
 #include "phantun_stats.h"
 
-static DEFINE_PER_CPU(s64[PHT_STAT_COUNT], pht_stats);
+DEFINE_PER_CPU(s64[PHT_STAT_COUNT], pht_stats);
 static struct kobject *pht_stats_kobj;
 
 /* Sums are not snapshots: concurrent updates on other CPUs can be missed
@@ -58,27 +58,6 @@ void pht_stats_reset(void) {
         for (i = 0; i < PHT_STAT_COUNT; i++)
             per_cpu(pht_stats, cpu)[i] = 0;
     }
-}
-
-void pht_stats_inc(enum pht_stat_id id) {
-    if (id >= PHT_STAT_COUNT)
-        return;
-
-    this_cpu_inc(pht_stats[id]);
-}
-
-void pht_stats_add(enum pht_stat_id id, unsigned int count) {
-    if (id >= PHT_STAT_COUNT)
-        return;
-
-    this_cpu_add(pht_stats[id], count);
-}
-
-void pht_stats_dec(enum pht_stat_id id) {
-    if (id >= PHT_STAT_COUNT)
-        return;
-
-    this_cpu_dec(pht_stats[id]);
 }
 
 int pht_stats_init_sysfs(void) {

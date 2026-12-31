@@ -4,6 +4,7 @@
 #ifndef PHANTUN_STATS_H
 #define PHANTUN_STATS_H
 
+#include <linux/percpu.h>
 #include <linux/types.h>
 
 /* The only list of counters: X(sysfs file name, id). The file names under
@@ -50,10 +51,17 @@ enum pht_stat_id {
 
 #undef PHT_STAT_ENUM_ENTRY
 
+DECLARE_PER_CPU(s64[PHT_STAT_COUNT], pht_stats);
+
+static inline void pht_stats_inc(enum pht_stat_id id) { this_cpu_inc(pht_stats[id]); }
+
+static inline void pht_stats_add(enum pht_stat_id id, unsigned int count) {
+    this_cpu_add(pht_stats[id], count);
+}
+
+static inline void pht_stats_dec(enum pht_stat_id id) { this_cpu_dec(pht_stats[id]); }
+
 void pht_stats_reset(void);
-void pht_stats_inc(enum pht_stat_id id);
-void pht_stats_add(enum pht_stat_id id, unsigned int count);
-void pht_stats_dec(enum pht_stat_id id);
 int pht_stats_init_sysfs(void);
 void pht_stats_exit_sysfs(void);
 
