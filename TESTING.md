@@ -97,6 +97,7 @@ Logs are automatically saved to `$TMPDIR/phantun-test-logs/YYYYMMDD_HHMMSS_<pid>
 
 ## Framework Structure
 
+- `tests/vm.py`: the VM and the module inside it, as plain classes. The benchmark in [BENCHMARK.md](BENCHMARK.md) uses them as well.
 - `tests/conftest.py`: Core framework. Provides:
   - `vm`: manages the virtme-ng / QEMU lifecycle (4G guest RAM, no `microvm`: its interrupt handling can hang the SSH connection). `vm.run()` raises `subprocess.TimeoutExpired` after 300s unless given another `timeout=`
   - `phantun_module`: installs via DKMS once per session and reloads module parameters through `/etc/modprobe.d/phantun.conf`. Unloading must succeed; otherwise the next test would run with the old parameters

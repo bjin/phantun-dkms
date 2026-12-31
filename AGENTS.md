@@ -16,6 +16,8 @@ This repo builds a Linux kernel module that runs Phantun-style fake-TCP in-kerne
 - `prepare-kernels.py`: CLI to download/verify Ubuntu mainline kernels for matrix testing
 - `DESIGN.md`: protocol/design notes
 - `TESTING.md`: detailed integration testing instructions
+- `BENCHMARK.md`: performance comparison with other tunnels, and hot-path measurements of module changes
+- `benchmark/`: the benchmark and its own flake; reuses the VM harness in `tests/`
 
 ## Build
 - Build module: `make`
@@ -23,6 +25,10 @@ This repo builds a Linux kernel module that runs Phantun-style fake-TCP in-kerne
 - `make` bootstraps `./autogen.sh` and `./configure` only when generated files are missing or stale.
 - If autodetect fails, pass `KDIR=/path/to/kernel/build`
 * Format: `./format.sh`
+
+## Benchmarking
+- NixOS only, with its own flake: `nix develop ./benchmark -c python3 benchmark/hotpath.py` compares the packet cost of the worktree with `HEAD`; `benchmark/run.py` compares phantun-dkms with other tunnels.
+- Read `BENCHMARK.md` before changing hot paths for performance or interpreting results.
 
 ## Testing
 - Integration tests use `pytest` + `virtme-ng` (COW snapshots).
