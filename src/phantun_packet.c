@@ -639,6 +639,12 @@ int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
         headroom += hdr_len - view->payload_offset;
     if (pskb_trim(skb, view->payload_offset + view->payload_len) || skb_cow_head(skb, headroom))
         return -ENOMEM;
+    /* An encapsulated packet can leave its own checksum to the device. The device
+     * will only get to know about ours, so complete that one here.
+     */
+    if (skb->ip_summed == CHECKSUM_PARTIAL &&
+        skb_checksum_start_offset(skb) >= view->payload_offset && skb_checksum_help(skb))
+        return -ENOMEM;
 
     skb_scrub_packet(skb, true);
     skb_clear_hash(skb);

@@ -5,6 +5,7 @@ import struct
 
 import pytest
 
+from endpoints import Endpoint, UdpSocket
 from guest import wire
 from helpers import (
     NS6_ADDR_A,
@@ -22,6 +23,7 @@ from helpers import (
     ensure_netns_topology,
     load_managed_module,
     parse_guest_json,
+    run_in_netns,
     run_netns_scenario,
     set_link_mtu,
     spawn_netns_scenario,
@@ -337,3 +339,28 @@ def test_bad_tcp_checksum_is_silently_dropped(family_link, vm, flags, payload):
     peer.send(flags, payload, seq=4095, corrupt_tcp_checksum=True)
     peer.expect_silence()
     assert_module_stats(vm, bad_checksum_dropped=1, flows_created=0, rst_sent=0, tcp_protocol_rejected=0)
+
+
+@pytest.mark.parametrize("udpcsum", ["udpcsum", "noudpcsum"])
+def test_checksums_inside_vxlan_are_completed(phantun_module, vm, udpcsum):
+    """VXLAN leaves the checksum of the packet it carries to the network card."""
+    source, target = 2222, 4444
+    # VXLAN chooses either of two source ports.
+    load_managed_module(phantun_module, managed_local_ports=f"{source},{source + 1},{target}")
+    ensure_netns_topology(vm)
+    inner = {NS_A: "10.99.0.1", NS_B: "10.99.0.2"}
+    for namespace, local, remote in ((NS_A, NS_ADDR_A, NS_ADDR_B), (NS_B, NS_ADDR_B, NS_ADDR_A)):
+        commands = [
+            f"ip link add vx0 type vxlan id 7 local {local} remote {remote}"
+            f" srcport {source} {source + 1} dstport {target} {udpcsum}",
+            f"ip addr add {inner[namespace]}/24 dev vx0",
+            "ip link set vx0 up",
+        ]
+        run_in_netns(vm, namespace, " && ".join(commands))
+    ends = [Endpoint(namespace, "vx0", addr, 9000) for namespace, addr in inner.items()]
+    app_a, app_b = UdpSocket(vm, *ends), UdpSocket(vm, *reversed(ends))
+    app_a.send("request")
+    app_b.expect("request")
+    app_b.send("reply")
+    app_a.expect("reply")
+    wait_for_stat(vm, "flows_established", ">=", 1)

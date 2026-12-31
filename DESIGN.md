@@ -817,6 +817,8 @@ The module does not change host source-validation policy; deployments must use l
 
 Established payloads travel in the skb of the UDP packet. Its payload stays in place, and new headers replace everything in front of it, including IPv4 options and IPv6 extension headers. The skb is detached from its socket first, which releases the socket's send buffer. Everything else that describes the UDP packet is reset, so that the result does not differ from a newly built packet: route, conntrack entry, encapsulation offsets, the hash of an inner flow, the delivery time, and the permission to fragment. The buffer is only reallocated if it has too little headroom or is shared; ordinary UDP sockets reserve less than fake TCP needs, WireGuard more. Other fake-TCP packets are built from scratch.
 
+A packet from an encapsulating device such as VXLAN can carry another packet whose checksum is left to the network card. The card only gets to know about the fake-TCP checksum, so the module completes the inner one first.
+
 For all of them:
 
 - set IPv4/TCP or IPv6/TCP headers explicitly; emit the TCP checksum as `CHECKSUM_PARTIAL` with a pseudo-header seed for the device or `skb_checksum_help` to resolve
