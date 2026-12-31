@@ -196,11 +196,14 @@ class Lab:
         rate = ["-b", f"{mbps}M"] if mbps else []
         return self._iperf(target, IPERF_PORT, ["-C", "bbr", *rate], duration, warmup, **options)
 
-    def udp(self, target, duration, streams=1, bits_per_sec=0, **options):
-        """Measure UDP from PORT_A upwards to PORT_B, as fast as possible unless the total rate is given."""
+    def udp(self, target, duration, streams=1, bits_per_sec=0, gso=False, **options):
+        """Measure UDP from PORT_A upwards to PORT_B, as fast as possible unless the total rate is given.
+
+        With gso, both applications pass many datagrams to and from the kernel at once.
+        """
         args = ["-u", "-l", str(UDP_PAYLOAD), "--cport", str(PORT_A), "-P", str(streams), "-w", "4M"]
         # The default pacing interval of 1 ms makes bursts that overflow socket buffers.
-        args += ["-b", str(int(bits_per_sec / streams)), "--pacing-timer", "100"]
+        args += ["-b", str(int(bits_per_sec / streams)), "--pacing-timer", "100", *(["--gsro"] if gso else [])]
         for last_attempt in (False, False, True):
             try:
                 return self._iperf(target, PORT_B, args, duration, warmup=1, **options)

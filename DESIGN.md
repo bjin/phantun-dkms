@@ -718,7 +718,8 @@ Behavior:
 - handshaking flow → queue one skb or drop
 - no flow → create initiator flow, queue one skb, send `SYN`
 - zero-payload UDP on an owned tuple is consumed/dropped instead of translated because fake-TCP payload data rides in ACK payloads and has no empty datagram representation
-- outbound UDP GSO superframes are software-segmented before translation; each segment is translated independently and the half-open one-skb queue rule applies per segment
+- an outbound UDP GSO superframe of an established flow becomes one TCP GSO skb with the same payload boundaries, and the device or its software fallback segments it
+- it is segmented before translation, and each datagram handled on its own, if the flow is not established, so that the half-open one-skb queue rule applies per datagram (only a superframe that was accepted just before its flow ended can be queued whole); if a datagram exceeds the payload cap or, with the longer TCP header, the path MTU; or if the whole no longer fits an IP packet with that header
 - if skb already carries conntrack state, confirm original UDP entry before stealing packet so translated inbound replies can match established host-firewall policy
 - keep the outbound UDP packet's transmit metadata for the fake-TCP packet (8.6)
 - original UDP skb is stolen from the stack
@@ -738,7 +739,7 @@ fixed builder limit, not a discovered path MTU; smaller paths can impose a lower
 limit, and larger paths do not raise it. Oversized outbound payloads are
 consumed/dropped without a size error or PMTU feedback to the original UDP
 socket, incrementing both `oversized_payloads_dropped` and `udp_packets_dropped`.
-The limit applies per datagram after UDP GSO segmentation.
+The limit applies to each datagram of a UDP GSO superframe.
 
 Inbound, the cap is the largest datagram that fits a 1500-byte IP packet with a
 UDP header: 1472 bytes over IPv4 or 1452 over IPv6. An

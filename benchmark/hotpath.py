@@ -33,6 +33,8 @@ WIREGUARD_SEND = "WireGuard, send, cycles/packet"
 WIREGUARD_RECEIVE = "WireGuard, receive, cycles/packet"
 ONE_WAY_SEND = "One-way UDP, send, cycles/packet"
 ONE_WAY_RECEIVE = "One-way UDP, receive, cycles/packet"
+GSO_SEND = "One-way UDP GSO, send, cycles/packet"
+GSO_RECEIVE = "One-way UDP GSO, receive, cycles/packet"
 # These settle first, and WireGuard is what the module is for.
 DECISIVE = (THROUGHPUT, WIREGUARD_SEND, WIREGUARD_RECEIVE)
 
@@ -84,6 +86,7 @@ def measure(lab, start_tunnel):
     # The module acknowledges every batch from a peer that never gets an answer,
     # so this is also the cost of sending and receiving those acknowledgements.
     one_way = lab.udp(NS_ADDR_B, SAMPLE_SEC, cycles_event=KERNEL_CYCLES)
+    gso = lab.udp(NS_ADDR_B, SAMPLE_SEC, gso=True, cycles_event=KERNEL_CYCLES)
     lab.add_wireguard(NS_ADDR_B)
     wireguard = lab.tcp(WG_PEER_B, SAMPLE_SEC, cycles_event=KERNEL_CYCLES)
     lab.tear_down()
@@ -94,6 +97,8 @@ def measure(lab, start_tunnel):
         WIREGUARD_RECEIVE: cycles_per_packet(wireguard, TCP_PAYLOAD, [lab.cpus[NS_B][0]]),
         ONE_WAY_SEND: cycles_per_packet(one_way, UDP_PAYLOAD, lab.cpus[NS_A]),
         ONE_WAY_RECEIVE: cycles_per_packet(one_way, UDP_PAYLOAD, lab.cpus[NS_B]),
+        GSO_SEND: cycles_per_packet(gso, UDP_PAYLOAD, lab.cpus[NS_A]),
+        GSO_RECEIVE: cycles_per_packet(gso, UDP_PAYLOAD, lab.cpus[NS_B]),
     }
 
 

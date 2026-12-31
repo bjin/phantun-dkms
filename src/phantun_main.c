@@ -48,14 +48,14 @@ static void phantun_account_udp_queue_result(bool queued) {
     pht_stats_inc(PHT_STAT_UDP_QUEUE_FULL_DROPPED);
 }
 
-static void phantun_account_udp_translation_failure(void) {
-    pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
-    pht_stats_inc(PHT_STAT_UDP_TRANSLATION_FAILED_DROPPED);
+static void phantun_account_udp_translation_failure(unsigned int datagrams) {
+    pht_stats_add(PHT_STAT_UDP_PACKETS_DROPPED, datagrams);
+    pht_stats_add(PHT_STAT_UDP_TRANSLATION_FAILED_DROPPED, datagrams);
 }
 
-static void phantun_account_udp_oversized(void) {
-    pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
-    pht_stats_inc(PHT_STAT_OVERSIZED_PAYLOADS_DROPPED);
+static void phantun_account_udp_oversized(unsigned int datagrams) {
+    pht_stats_add(PHT_STAT_UDP_PACKETS_DROPPED, datagrams);
+    pht_stats_add(PHT_STAT_OVERSIZED_PAYLOADS_DROPPED, datagrams);
 }
 
 static bool phantun_io_error_is_transient(int ret) {
@@ -547,7 +547,8 @@ enum phantun_send_result {
     PHT_SEND_FATAL,
 };
 
-/* Consumes @skb, which @view describes.
+/* Consumes @skb, which @view describes. It may be a UDP GSO superframe that
+ * pht_batch_can_become_fake_tcp() has accepted.
  *
  * @immediate means LOCAL_OUT is sending its current datagram rather than
  * replaying a queued one. Only then does @meta become the flow's local_tx_meta,
@@ -557,6 +558,7 @@ static enum phantun_send_result
 phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
                              const struct pht_l4_view *view, struct sk_buff *skb,
                              const struct pht_tx_meta *meta, bool immediate) {
+    const unsigned int datagrams = pht_datagram_count(skb, view);
     u32 local_seq_window_start;
     bool stale_generation;
     bool transient_failure;
@@ -565,8 +567,8 @@ phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pa
     int ifindex;
     int ret;
 
-    if (view->payload_len > pht_fake_tcp_max_payload_len(view->family)) {
-        phantun_account_udp_oversized();
+    if (!skb_is_gso(skb) && view->payload_len > pht_fake_tcp_max_payload_len(view->family)) {
+        phantun_account_udp_oversized(1);
         kfree_skb(skb);
         return PHT_SEND_DROPPED;
     }
@@ -637,10 +639,10 @@ phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pa
     if (stale_generation)
         return PHT_SEND_DROPPED;
     if (ret == -EMSGSIZE) {
-        phantun_account_udp_oversized();
+        phantun_account_udp_oversized(datagrams);
         return PHT_SEND_DROPPED;
     }
-    phantun_account_udp_translation_failure();
+    phantun_account_udp_translation_failure(datagrams);
     if (transient_failure)
         return PHT_SEND_DROPPED;
 
@@ -683,7 +685,7 @@ static enum phantun_send_result phantun_flush_queued_udp(struct pht_flow *flow) 
 
     ret = phantun_parse_udp_skb(queued_skb, &qview);
     if (ret) {
-        phantun_account_udp_translation_failure();
+        phantun_account_udp_translation_failure(1);
         pht_pr_warn_rl("failed to parse queued UDP datagram: %d\n", ret);
         kfree_skb(queued_skb);
         pht_flow_retire(flow);
@@ -819,8 +821,9 @@ static int phantun_confirm_outbound_udp_conntrack(struct sk_buff *skb) {
 }
 
 /* UDP GSO superframes reach LOCAL_OUT before software/device segmentation.
- * Split owned UDP_L4 skbs here so each datagram follows the normal fake-TCP
- * translation path and half-open one-skb queue contract independently.
+ * Split those that phantun_local_out_can_batch() refused, so that each datagram
+ * follows the normal fake-TCP translation path and half-open one-skb queue
+ * contract independently.
  */
 static unsigned int phantun_local_out_segment_gso(void *priv, struct sk_buff *skb,
                                                   const struct nf_hook_state *state) {
@@ -830,12 +833,10 @@ static unsigned int phantun_local_out_segment_gso(void *priv, struct sk_buff *sk
     struct sk_buff *next;
     long err;
 
-    if (!skb_is_gso(skb))
-        return NF_ACCEPT;
     if (!(skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4)) {
         pht_pr_warn_rl("dropping outbound UDP skb with unexpected gso_type %#x\n",
                        skb_shinfo(skb)->gso_type);
-        phantun_account_udp_translation_failure();
+        phantun_account_udp_translation_failure(1);
         return NF_DROP;
     }
     if (skb->protocol == htons(ETH_P_IPV6))
@@ -845,7 +846,7 @@ static unsigned int phantun_local_out_segment_gso(void *priv, struct sk_buff *sk
     if (IS_ERR_OR_NULL(segs)) {
         err = IS_ERR(segs) ? PTR_ERR(segs) : -EINVAL;
         pht_pr_warn_rl("failed to segment outbound UDP GSO skb: %ld\n", err);
-        phantun_account_udp_translation_failure();
+        phantun_account_udp_translation_failure(1);
         return NF_DROP;
     }
 
@@ -928,14 +929,14 @@ static struct sk_buff *phantun_local_out_open_initiator(const struct phantun_loc
     new_flow =
         pht_flow_create(ctx->flows, &ctx->ep, PHT_FLOW_ROLE_INITIATOR, PHT_FLOW_STATE_SYN_SENT);
     if (IS_ERR(new_flow)) {
-        phantun_account_udp_translation_failure();
+        phantun_account_udp_translation_failure(1);
         pht_pr_warn_rl("failed to create initiator flow: %ld\n", PTR_ERR(new_flow));
         kfree_skb(skb);
         return NULL;
     }
 
     if (!phantun_pick_reopen_isn(prev_seq, has_prev_seq, &init_seq)) {
-        phantun_account_udp_translation_failure();
+        phantun_account_udp_translation_failure(1);
         pht_pr_warn_rl("failed to choose reopen ISN for new flow\n");
         pht_flow_put(new_flow);
         kfree_skb(skb);
@@ -971,7 +972,7 @@ static struct sk_buff *phantun_local_out_open_initiator(const struct phantun_loc
         if (ret == -ENOSPC)
             pht_stats_inc(PHT_STAT_UDP_PACKETS_DROPPED);
         else
-            phantun_account_udp_translation_failure();
+            phantun_account_udp_translation_failure(1);
         pht_pr_warn_rl("failed to insert initiator flow: %d\n", ret);
         /* Freeing the unpublished flow also frees @skb from its queue. */
         pht_flow_put(new_flow);
@@ -987,7 +988,7 @@ static struct sk_buff *phantun_local_out_open_initiator(const struct phantun_loc
         pht_pr_warn_rl("failed to emit fake-TCP SYN: %d\n", ret);
         /* Transient local drops leave the SYN to the handshake retransmit timer. */
         if (!phantun_io_error_is_transient(ret)) {
-            phantun_account_udp_translation_failure();
+            phantun_account_udp_translation_failure(1);
             pht_flow_discard(new_flow);
         }
     }
@@ -1041,6 +1042,28 @@ static void phantun_local_out_dispatch(const struct phantun_local_out_ctx *ctx,
     } while (skb);
 }
 
+/* Whether a UDP GSO superframe can be sent as a whole. The handshake queue is
+ * meant for a single datagram, so the flow must be established. If it ends before
+ * the superframe is sent, a new flow may still queue it, which does no harm.
+ */
+static bool phantun_local_out_can_batch(const struct phantun_local_out_ctx *ctx,
+                                        const struct sk_buff *skb) {
+    struct pht_flow *flow;
+    bool established;
+
+    if (!pht_batch_can_become_fake_tcp(skb, &ctx->view))
+        return false;
+    flow = pht_flow_lookup(ctx->flows, &ctx->ep);
+    if (!flow)
+        return false;
+
+    spin_lock_bh(&flow->lock);
+    established = flow->state == PHT_FLOW_STATE_ESTABLISHED;
+    spin_unlock_bh(&flow->lock);
+    pht_flow_put(flow);
+    return established;
+}
+
 static bool phantun_outbound_destination_is_nonunicast(const struct sk_buff *skb,
                                                        const struct pht_addr *addr) {
     if (addr->family == AF_INET) {
@@ -1065,7 +1088,6 @@ static bool phantun_outbound_destination_is_nonunicast(const struct sk_buff *skb
  */
 unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_hook_state *state) {
     struct phantun_local_out_ctx ctx;
-    unsigned int verdict;
     int ret;
 
     if (!state || !skb)
@@ -1103,9 +1125,8 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
         return NF_DROP;
     }
 
-    verdict = phantun_local_out_segment_gso(priv, skb, state);
-    if (verdict != NF_ACCEPT)
-        return verdict;
+    if (skb_is_gso(skb) && !phantun_local_out_can_batch(&ctx, skb))
+        return phantun_local_out_segment_gso(priv, skb, state);
 
     if (!ctx.view.payload_len) {
         /* Zero-payload fake-TCP ACKs are control/liveness frames, so the
@@ -1119,7 +1140,7 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
 
     ret = phantun_confirm_outbound_udp_conntrack(skb);
     if (ret) {
-        phantun_account_udp_translation_failure();
+        phantun_account_udp_translation_failure(pht_datagram_count(skb, &ctx.view));
         pht_pr_warn_rl("failed to confirm outbound UDP conntrack before translation: %d\n", ret);
         kfree_skb(skb);
         return NF_STOLEN;
@@ -1129,7 +1150,7 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
      * attached without a reference.
      */
     if (skb_dst(skb) && !skb_dst_force(skb)) {
-        phantun_account_udp_translation_failure();
+        phantun_account_udp_translation_failure(pht_datagram_count(skb, &ctx.view));
         kfree_skb(skb);
         return NF_STOLEN;
     }
@@ -1195,8 +1216,7 @@ static void phantun_pre_routing_send_rstack(const struct phantun_pre_routing_ctx
 }
 
 static void phantun_pre_routing_deliver_udp(struct phantun_pre_routing_ctx *ctx) {
-    const unsigned int gso_size = skb_shinfo(ctx->skb)->gso_size;
-    const unsigned int datagrams = gso_size ? DIV_ROUND_UP(ctx->view.payload_len, gso_size) : 1;
+    const unsigned int datagrams = pht_datagram_count(ctx->skb, &ctx->view);
 
     ctx->verdict = NF_STOLEN;
     if (pht_deliver_fake_tcp_payload(ctx->skb, &ctx->ep, &ctx->view, ctx->state,

@@ -22,6 +22,7 @@ from helpers import (
     ensure_netns_topology,
     load_managed_module,
     require_runtime_ipv6_support,
+    run_in_netns,
 )
 from vm import VM, PhantunModule, build_dkms_tarball, kernel_problems
 
@@ -165,7 +166,8 @@ def raw_link(phantun_module, vm):
 
     It returns (app, peer): a UDP application socket on a managed port in NS_A, and
     a RawPeer in NS_B on an unmanaged port. Handshake and keepalive timers are long
-    by default, so that the module only sends what the test provokes.
+    by default, so that the module only sends what the test provokes. The module's
+    link does not take GSO skbs, so that the peer sees what a wire would carry.
     """
 
     def connect(ipv6=False, tx_queues=1, **module_options):
@@ -173,6 +175,7 @@ def raw_link(phantun_module, vm):
             phantun_module, **{"handshake_timeout_ms": 30000, "keepalive_interval_sec": 600, **module_options}
         )
         ensure_netns_topology(vm, with_ipv6=ipv6, tx_queues=tx_queues)
+        run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "gso_max_segs", "1"])
         module = Endpoint(NS_A, VETH_A, NS6_ADDR_A if ipv6 else NS_ADDR_A, PORTS_A[0])
         remote = Endpoint(NS_B, VETH_B, NS6_ADDR_B if ipv6 else NS_ADDR_B, RAW_PEER_PORT)
         return UdpSocket(vm, module, remote), RawPeer(vm, remote, module)

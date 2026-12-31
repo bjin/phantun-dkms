@@ -17,6 +17,7 @@ from helpers import (
     PORTS_A,
     PORTS_B,
     RAW_PEER_PORT,
+    VETH_A,
     assert_completed,
     assert_module_stats,
     cleanup_netns_topology,
@@ -203,6 +204,8 @@ def test_ipv6_generated_fake_tcp_checksum_state_is_valid_or_partial(phantun_modu
 def test_netns_translated_udp_checksums_cover_payload_boundaries(phantun_module, vm, ipv6, gso):
     load_managed_module(phantun_module)
     ensure_netns_topology(vm, with_ipv6=ipv6)
+    # Raw sockets would read a superframe that crossed the link as one packet.
+    run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "gso_max_segs", "1"])
     src_addr, dst_addr = (NS6_ADDR_A, NS6_ADDR_B) if ipv6 else (NS_ADDR_A, NS_ADDR_B)
     src_port, dst_port = PORTS_A[0], PORTS_B[0]
     # Odd GSO segments exercise checksum boundaries after segmentation; normal

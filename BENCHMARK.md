@@ -103,6 +103,7 @@ This example is a test of the benchmark itself: the worktree wastes 100 ns on ev
 - **Cycles per packet** are the kernel's, on the CPUs that run the module. The difference to "no module" is what the module costs, including the kernel functions it calls. In the example, the base spends about 5500 cycles on sending a packet and 6100 on receiving one.
 - **WireGuard** rows are the ones to optimize for. Their send cost is measured on the vCPU of WireGuard's transmit worker, their receive cost on the one that takes packets from the wire.
 - **One-way UDP** rows include the module's acknowledgements of every packet or GRO batch. They react to how packets happen to be batched: in the example they improve, because the slower receiver handles more packets at once. Do not judge a change by them alone.
+- **One-way UDP GSO** rows are for applications that pass many datagrams to the kernel at once, like `wireguard-go`. A packet is still a single datagram on the wire.
 - **Throughput** is limited by the receiving CPU. A cheaper send path shows in its cycles, but hardly in the throughput.
 
 Measurements of both builds alternate, and the table is updated after each pair, so an obvious result does not have to be waited for: stop with Ctrl-C at any time. By default, the run ends when the changes with WireGuard are known to ±2%, after 3 to 5 pairs. For smaller improvements, use `--precision 1`, which may also need a higher `--max-pairs`. A change "within noise" is not proven to be zero, and with five rows, one that is barely outside its margin can still be chance.

@@ -454,8 +454,9 @@ header, is:
 Larger payloads are consumed/dropped during translation without returning a
 size error or generating PMTU feedback to the UDP application; `sendto()`
 success does not mean delivery. These drops increment `oversized_payloads_dropped`
-and `udp_packets_dropped`. UDP GSO is segmented first, so the cap applies to each
-resulting datagram, not the entire superframe.
+and `udp_packets_dropped`. For UDP GSO, the cap applies to each datagram, not the
+entire superframe. A superframe otherwise stays one packet for firewall rules and
+route-cache counters, like a TCP one.
 
 A smaller path MTU can impose a lower usable limit; a jumbo MTU does not raise
 these caps. Budget the application's encapsulation headers as well when setting

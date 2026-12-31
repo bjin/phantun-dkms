@@ -166,6 +166,14 @@ struct pht_l4_view {
     unsigned int payload_len;
 };
 
+/* How many datagrams a GSO or ordinary @skb carries. */
+static inline unsigned int pht_datagram_count(const struct sk_buff *skb,
+                                              const struct pht_l4_view *view) {
+    const unsigned int gso_size = skb_shinfo(skb)->gso_size;
+
+    return gso_size ? DIV_ROUND_UP(view->payload_len, gso_size) : 1;
+}
+
 void pht_packet_init(void);
 unsigned int pht_fake_tcp_max_payload_len(u8 family);
 unsigned int pht_udp_max_payload_len(u8 family);
@@ -178,6 +186,7 @@ int pht_tx_fake_tcp_route(struct net *net, const struct pht_tx_route_key *key,
                           struct pht_tx_route_result *route);
 int pht_tx_fake_tcp_with_dst(struct net *net, struct sk_buff *skb, u8 family,
                              struct dst_entry *dst);
+bool pht_batch_can_become_fake_tcp(const struct sk_buff *skb, const struct pht_l4_view *view);
 int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
                         const struct pht_l4_view *view, u32 seq, u32 ack,
                         const struct pht_tx_meta *meta);

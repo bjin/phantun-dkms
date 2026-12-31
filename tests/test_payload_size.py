@@ -201,6 +201,43 @@ def test_path_mtu_payload_drop_keeps_established_flow_alive(family_link, vm):
     assert_module_stats(vm, flows_created=1, flows_established=1, rst_sent=0)
 
 
+def test_outbound_gso_limits(family_link, vm):
+    """A superframe that cannot be sent as one is judged datagram by datagram."""
+    app, peer = family_link()
+    ipv6 = ":" in peer.module.addr
+    cap = 1440 if ipv6 else 1460
+    app.send("open")
+    peer.accept(PEER_ISN, final_payload="open")
+    sent = 0
+
+    def expect_datagrams(data, size):
+        nonlocal sent
+        for start in range(0, len(data), size):
+            peer.expect("ack", data[start : start + size], seq=peer.ack + sent)
+            sent += len(data[start : start + size])
+
+    # The longest superframe that still fits an IP packet with a TCP header, and
+    # the longest one that the application can send.
+    for length in (65535 - (60 if ipv6 else 40), 65535 - (48 if ipv6 else 28)):
+        data = "".join(chr(ord("A") + index % 26) for index in range(length))
+        app.send(data, gso=cap)
+        expect_datagrams(data, cap)
+    assert_module_stats(vm, udp_packets_dropped=0)
+
+    # Above the payload cap, only the last datagram is short enough.
+    app.send("X" * (cap + 1) * 2 + "short", gso=cap + 1)
+    expect_datagrams("short", cap)
+    assert_module_stats(vm, oversized_payloads_dropped=2, udp_packets_dropped=2)
+
+    # The same above the path MTU, where refused datagrams use up sequence space.
+    run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "1300"])
+    app.send("Y" * (cap - 199) * 2 + "short", gso=cap - 199)
+    sent += (cap - 199) * 2
+    expect_datagrams("short", cap)
+    peer.expect_silence()
+    assert_module_stats(vm, oversized_payloads_dropped=4, udp_packets_dropped=4, flows_created=1, rst_sent=0)
+
+
 @pytest.mark.parametrize("state", ["established", "final_ack"])
 def test_inbound_payload_cap(family_link, vm, state):
     app, peer = family_link()

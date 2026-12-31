@@ -635,10 +635,38 @@ int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 s
     return pht_tx_fake_tcp(net, skb, ep, meta, out_ifindex);
 }
 
+/* Whether the datagrams of a UDP GSO @skb can stay together as one TCP GSO skb.
+ * Otherwise, some of them have to be refused, which needs a look at each.
+ */
+bool pht_batch_can_become_fake_tcp(const struct sk_buff *skb, const struct pht_l4_view *view) {
+    const unsigned int hdr_len = pht_ip_hdr_len(view->family) + sizeof(struct tcphdr);
+    const unsigned int gso_size = skb_shinfo(skb)->gso_size;
+    const struct dst_entry *dst = skb_dst(skb);
+
+    if ((skb_shinfo(skb)->gso_type & ~SKB_GSO_DODGY) != SKB_GSO_UDP_L4)
+        return false;
+    /* What fits with a UDP header may not with the longer TCP header. */
+    return view->payload_len > gso_size && hdr_len + view->payload_len <= IP_MAX_MTU &&
+           gso_size <= pht_fake_tcp_max_payload_len(view->family) && dst &&
+           hdr_len + gso_size <= dst_mtu(dst);
+}
+
+/* Change the protocol of a GSO @skb, whose shared info must be private. The
+ * payload boundaries stay the same.
+ */
+static void pht_set_gso_type(struct sk_buff *skb, const struct pht_l4_view *view,
+                             unsigned int type) {
+    struct skb_shared_info *shinfo = skb_shinfo(skb);
+
+    shinfo->gso_type = type | (shinfo->gso_type & SKB_GSO_DODGY);
+    shinfo->gso_segs = pht_datagram_count(skb, view);
+}
+
 /* Turn an outbound UDP packet, whose socket has been detached, into the fake-TCP
  * packet that carries its payload. The payload stays where it is, and the new
  * headers replace everything in front of it, including IPv4 options and IPv6
- * extension headers.
+ * extension headers. A UDP GSO skb becomes a TCP one. The stack numbers the IPv4
+ * IDs of its segments from zero, the ID of all other fake-TCP packets.
  *
  * The result has to pass for a newly generated packet, so nothing may stay that
  * describes the UDP one: route, conntrack entry, encapsulation offsets, the hash
@@ -662,7 +690,8 @@ int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
      */
     if (hdr_len > view->payload_offset)
         headroom += hdr_len - view->payload_offset;
-    if (pskb_trim(skb, view->payload_offset + view->payload_len) || skb_cow_head(skb, headroom))
+    if (pskb_trim(skb, view->payload_offset + view->payload_len) ||
+        (skb_is_gso(skb) && skb_unclone(skb, GFP_ATOMIC)) || skb_cow_head(skb, headroom))
         return -ENOMEM;
     /* An encapsulated packet can leave its own checksum to the device. The device
      * will only get to know about ours, so complete that one here.
@@ -677,6 +706,8 @@ int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
     SKB_RESET_DELIVERY_TIME_COMPAT(skb);
     skb->encapsulation = 0;
     memset(skb->cb, 0, sizeof(skb->cb));
+    if (skb_is_gso(skb))
+        pht_set_gso_type(skb, view, view->family == AF_INET6 ? SKB_GSO_TCPV6 : SKB_GSO_TCPV4);
 
     __skb_pull(skb, view->payload_offset);
     __skb_push(skb, hdr_len);
@@ -732,12 +763,8 @@ static int pht_fake_tcp_to_udp(struct sk_buff *skb, const struct pht_endpoint_pa
         skb_ensure_writable(skb, view->payload_offset))
         return -ENOMEM;
 
-    if (skb_is_gso(skb)) {
-        struct skb_shared_info *shinfo = skb_shinfo(skb);
-
-        shinfo->gso_type = SKB_GSO_UDP_L4 | (shinfo->gso_type & SKB_GSO_DODGY);
-        shinfo->gso_segs = DIV_ROUND_UP(view->payload_len, shinfo->gso_size);
-    }
+    if (skb_is_gso(skb))
+        pht_set_gso_type(skb, view, SKB_GSO_UDP_L4);
 
     /* A verified TCP segment and its pseudo-header sum up to zero. The negated
      * sum of all but the payload and the addresses is therefore the sum of just
