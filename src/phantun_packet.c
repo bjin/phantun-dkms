@@ -6,10 +6,12 @@
 #include <linux/gfp.h>
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
+#include <linux/jhash.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_bridge.h>
+#include <linux/random.h>
 #include <linux/skbuff.h>
 #include <linux/string.h>
 #include <linux/tcp.h>
@@ -31,6 +33,10 @@
 #include "phantun_compat.h" // IWYU pragma: keep
 #include "phantun_packet.h"
 #include "phantun_stats.h"
+
+static u32 pht_tx_hash_seed __ro_after_init;
+
+void __init pht_packet_init(void) { pht_tx_hash_seed = get_random_u32(); }
 
 unsigned int pht_fake_tcp_max_payload_len(u8 family) {
     switch (family) {
@@ -520,6 +526,24 @@ static void pht_set_partial_csum(struct sk_buff *skb, u8 protocol, __sum16 *chec
     skb->csum_offset = (unsigned char *)check - skb_transport_header(skb);
 }
 
+/* The hash that selects transmit queues and fair-queueing buckets. TCP packets
+ * normally inherit it from their socket. Without one, the stack would dissect
+ * every packet for it. All packets of a tuple have to share the hash, control
+ * packets included, or they could overtake each other.
+ */
+static u32 pht_tx_hash(const struct pht_endpoint_pair *ep) {
+    const u32 ports = ((u32)(__force u16)ep->local_port << 16) | (__force u16)ep->remote_port;
+    const u32 seed = pht_tx_hash_seed;
+
+#if IS_ENABLED(CONFIG_IPV6)
+    if (ep->local_addr.family == AF_INET6)
+        return jhash_3words(__ipv6_addr_jhash(&ep->local_addr.v6, seed),
+                            __ipv6_addr_jhash(&ep->remote_addr.v6, seed), ports, seed);
+#endif
+    return jhash_3words((__force u32)ep->local_addr.v4, (__force u32)ep->remote_addr.v4, ports,
+                        seed);
+}
+
 /* Write the headers of a fake-TCP packet at skb->data, in front of its payload,
  * and apply the transmit metadata. ip_local_out() computes the IPv4 header
  * checksum.
@@ -552,6 +576,7 @@ static void pht_write_fake_tcp_headers(struct sk_buff *skb, const struct pht_end
 
     skb->mark = meta->mark;
     skb->priority = meta->priority;
+    __skb_set_sw_hash(skb, pht_tx_hash(ep), true);
 }
 
 /* Consumes @skb. */
@@ -647,7 +672,6 @@ int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
         return -ENOMEM;
 
     skb_scrub_packet(skb, true);
-    skb_clear_hash(skb);
     skb_set_queue_mapping(skb, 0);
     skb_set_dst_pending_confirm(skb, 0);
     SKB_RESET_DELIVERY_TIME_COMPAT(skb);

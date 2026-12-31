@@ -320,7 +320,7 @@ def cleanup_netns_topology(vm, namespaces=(NS_A, NS_B)):
         vm.run(["ip", "netns", "del", namespace], check=False)
 
 
-def ensure_netns_topology(vm, with_ipv6=False, namespace_delay_sec=0):
+def ensure_netns_topology(vm, with_ipv6=False, namespace_delay_sec=0, tx_queues=1):
     """Connect NS_A and NS_B with a veth pair. The guest_state fixture removes them."""
     cleanup_netns_topology(vm)
     ends = (
@@ -334,7 +334,7 @@ def ensure_netns_topology(vm, with_ipv6=False, namespace_delay_sec=0):
         f"ip netns add {NS_A}",
         f"sleep {namespace_delay_sec}",
         f"ip netns add {NS_B}",
-        f"ip link add {VETH_A} netns {NS_A} type veth peer name {VETH_B} netns {NS_B}",
+        f"ip link add {VETH_A} numtxqueues {tx_queues} netns {NS_A} type veth peer name {VETH_B} netns {NS_B}",
     ]
     for namespace, device, addr, addr6, _, _ in ends:
         commands.append(f"ip -n {namespace} link set lo up")

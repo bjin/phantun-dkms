@@ -1941,6 +1941,7 @@ static int __init phantun_init(void) {
     if (ret)
         return ret;
 
+    pht_packet_init();
     pht_stats_reset();
     ret = pht_stats_init_sysfs();
     if (ret)

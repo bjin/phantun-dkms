@@ -166,6 +166,7 @@ struct pht_l4_view {
     unsigned int payload_len;
 };
 
+void pht_packet_init(void);
 unsigned int pht_fake_tcp_max_payload_len(u8 family);
 unsigned int pht_udp_max_payload_len(u8 family);
 void pht_tx_meta_init(struct pht_tx_meta *meta);

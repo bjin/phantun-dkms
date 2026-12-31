@@ -168,11 +168,11 @@ def raw_link(phantun_module, vm):
     by default, so that the module only sends what the test provokes.
     """
 
-    def connect(ipv6=False, **module_options):
+    def connect(ipv6=False, tx_queues=1, **module_options):
         load_managed_module(
             phantun_module, **{"handshake_timeout_ms": 30000, "keepalive_interval_sec": 600, **module_options}
         )
-        ensure_netns_topology(vm, with_ipv6=ipv6)
+        ensure_netns_topology(vm, with_ipv6=ipv6, tx_queues=tx_queues)
         module = Endpoint(NS_A, VETH_A, NS6_ADDR_A if ipv6 else NS_ADDR_A, PORTS_A[0])
         remote = Endpoint(NS_B, VETH_B, NS6_ADDR_B if ipv6 else NS_ADDR_B, RAW_PEER_PORT)
         return UdpSocket(vm, module, remote), RawPeer(vm, remote, module)

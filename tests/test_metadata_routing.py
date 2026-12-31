@@ -1,5 +1,7 @@
 """skb metadata (mark, DSCP, traffic class, UID, oif) on fake TCP and the flow route cache."""
 
+import json
+
 import pytest
 
 from endpoints import UdpSocket
@@ -949,3 +951,22 @@ def test_netns_collision_loser_retransmit_preserves_outbound_metadata(raw_link, 
     assert retransmitted.tos == tos
     assert synack_probe.packets(vm, "inbound_marked_synack") > 0
     assert_module_stats(vm, collisions_lost=1, collisions_won=0, flows_established=0)
+
+
+def test_flow_keeps_its_transmit_queue(family_link, vm):
+    """Control packets and payloads must not overtake each other in different queues."""
+    app, peer = family_link(tx_queues=16)
+    run_in_netns(vm, NS_A, ["tc", "qdisc", "add", "dev", VETH_A, "root", "handle", "1:", "mq"])
+    peer.open(4095)
+    peer.send_data(b"inbound")
+    app.expect(b"inbound")
+    peer.expect("ack")
+    for _ in range(5):
+        app.send(b"outbound")
+        peer.expect("ack", b"outbound")
+
+    result = run_in_netns(vm, NS_A, ["tc", "-j", "-s", "qdisc", "show", "dev", VETH_A])
+    queues = [queue["packets"] for queue in json.loads(result.stdout) if queue["kind"] != "mq"]
+    assert len(queues) == 16
+    # Neighbor discovery may add a packet to any queue.
+    assert max(queues) >= sum("module -> peer" in line for line in peer.transcript) >= 7
