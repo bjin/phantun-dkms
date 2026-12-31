@@ -80,6 +80,25 @@ Use this when you want Phantun-like fake TCP, but you want:
 
 Typical target: **WireGuard** or **`wireguard-go`**.
 
+## Performance
+
+| | WireGuard, Gbps | WireGuard at 50 ms RTT, Gbps | One-way UDP, Gbps | CPU at 500 Mbps, GHz | Ping at 500 Mbps, µs |
+|---|---:|---:|---:|---:|---:|
+| *No tunnel* | 9.60 | 3.83 | 10.34 | 2.0 | 83 |
+| **`phantun-dkms`** | **4.52** | **2.35** | **3.65** | **2.9** | **93** |
+| [Mimic](https://github.com/hack3ric/mimic) (eBPF) | 5.75 | 2.88 | 6.94 | 2.6 | 88 |
+| [Phantun](https://github.com/dndx/phantun) | 0.66 | 1.44 | 1.02 | 8.6 | 289 |
+| [udp2raw](https://github.com/wangyu-/udp2raw), encryption off | 0.84 | 0.93 | 1.31 | 10.1 | 238 |
+| udp2raw, default encryption | 0.64 | 0.65 | 1.07 | 12.1 | 284 |
+
+With WireGuard, `phantun-dkms` is about 7 times as fast as Phantun on a fast link and 1.6 times at 50 ms. At 500 Mbps on the fast link, it uses a third of Phantun's CPU cycles. Mimic, which also runs in the kernel, is faster still.
+
+- **WireGuard**: one `iperf3` TCP stream through WireGuard and the tunnel. CPU and ping are measured on the fast link, while that stream is limited to 500 Mbps.
+- **One-way UDP**: `iperf3 -u` without WireGuard, at the highest rate with less than 0.1% packet loss.
+- **CPU**: clock cycles that both ends use together. A fully used 4 GHz core counts as 4 GHz.
+
+Each number is the median of 5 runs between two emulated hosts in one VM (Ryzen 7 PRO 8845HS, Linux 7.3.9, December 2026). Both hosts share one CPU, so compare the rows with each other rather than with your own network. [BENCHMARK.md](BENCHMARK.md) has the details and shows how to run it yourself.
+
 ## Quick start
 
 ### Build & Install from source code
