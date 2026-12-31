@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from math import expm1, inf, log, sinh, sqrt
+from math import expm1, inf, log, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 from threading import Thread
@@ -103,22 +103,27 @@ def measure(lab, start_tunnel):
 
 
 def change(pairs, metric):
-    """Return the mean relative change from base to worktree, and half its 95% confidence interval.
+    """Return the mean relative change from base to worktree, and both ends of its 95% confidence interval.
 
     Ratios are averaged as logarithms, so that a change and its reversal cancel out.
+    The interval is therefore not symmetric.
     """
     ratios = [log(worktree[metric] / base[metric]) for base, worktree in pairs]
-    delta = expm1(mean(ratios))
-    if len(ratios) == 1:
-        return delta, inf
-    margin = T95[min(len(ratios), len(T95)) - 1] * stdev(ratios) / sqrt(len(ratios))
-    return delta, (1 + delta) * sinh(margin)
+    center = mean(ratios)
+    margin = inf
+    if len(ratios) > 1:
+        margin = T95[min(len(ratios), len(T95)) - 1] * stdev(ratios) / sqrt(len(ratios))
+    return expm1(center), expm1(center - margin), expm1(center + margin)
 
 
-def describe_change(delta, margin):
-    if margin == inf:
+def describe_change(delta, low, high):
+    if high == inf:
         return f"{delta:+.1%}, first pair"
-    return f"{delta:+.1%} ±{margin:.1%}{'' if abs(delta) > margin else ', within noise'}"
+    return f"{delta:+.1%} [{low:+.1%}, {high:+.1%}]{', within noise' if low <= 0 <= high else ''}"
+
+
+def uncertainty(delta, low, high):
+    return max(delta - low, high - delta)
 
 
 def render(pairs, without_module):
@@ -146,7 +151,7 @@ def compare(lab, base, worktree, precision, max_pairs):
             samples[lab.module] = measure(lab, start_phantun_dkms)
         pairs.append((samples[base], samples[worktree]))
         print(f"\nAfter {len(pairs)} of at most {max_pairs} pairs:\n{render(pairs, without_module)}", flush=True)
-        if len(pairs) >= MIN_PAIRS and all(change(pairs, metric)[1] <= precision for metric in DECISIVE):
+        if len(pairs) >= MIN_PAIRS and all(uncertainty(*change(pairs, metric)) <= precision for metric in DECISIVE):
             break
 
 

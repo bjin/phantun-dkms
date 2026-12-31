@@ -91,11 +91,11 @@ Emulating two machines and a network in one VM invites results that no real netw
 ```
 After 3 of at most 8 pairs:
                                      no module   base  worktree  change, 95% confidence
-TCP over WireGuard, Gbps                 10.20   4.40      4.18  -5.2% ±1.3%
-WireGuard, send, cycles/packet            4427   9964     10155  +1.9% ±2.4%, within noise
-WireGuard, receive, cycles/packet         4478  10597     11203  +5.6% ±1.0%
-One-way UDP, send, cycles/packet         10176  18553     17714  -4.6% ±1.4%
-One-way UDP, receive, cycles/packet      16786  19220     18561  -3.5% ±1.9%
+TCP over WireGuard, Gbps                 10.20   4.40      4.18  -5.1% [-6.3%, -3.8%]
+WireGuard, send, cycles/packet            4427   9964     10155  +1.9% [-0.5%, +4.4%], within noise
+WireGuard, receive, cycles/packet         4478  10597     11203  +5.8% [+4.7%, +6.8%]
+One-way UDP, send, cycles/packet         10176  18553     17714  -4.5% [-5.8%, -3.1%]
+One-way UDP, receive, cycles/packet      16786  19220     18561  -3.4% [-5.3%, -1.6%]
 ```
 
 This example is a test of the benchmark itself: the worktree wastes 100 ns on every received packet, about 500 cycles.
