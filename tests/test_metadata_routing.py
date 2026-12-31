@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from endpoints import UdpSocket
+from endpoints import RawPeer, UdpSocket
 from helpers import (
     MANAGED_LOCAL_PORTS,
     NS6_ADDR_A,
@@ -953,20 +953,59 @@ def test_netns_collision_loser_retransmit_preserves_outbound_metadata(raw_link, 
     assert_module_stats(vm, collisions_lost=1, collisions_won=0, flows_established=0)
 
 
-def test_flow_keeps_its_transmit_queue(family_link, vm):
+def test_flows_keep_their_transmit_queues(family_link, vm):
     """Control packets and payloads must not overtake each other in different queues."""
-    app, peer = family_link(tx_queues=16)
+    app, first = family_link(tx_queues=16)
+    second = RawPeer(vm, first.local._replace(port=first.local.port + 1), first.module)
+    classes = [f"1:{index:x}" for index in range(1, 17)]
     run_in_netns(vm, NS_A, ["tc", "qdisc", "add", "dev", VETH_A, "root", "handle", "1:", "mq"])
-    peer.open(4095)
-    peer.send_data(b"inbound")
-    app.expect(b"inbound")
-    peer.expect("ack")
-    for _ in range(5):
-        app.send(b"outbound")
-        peer.expect("ack", b"outbound")
 
-    result = run_in_netns(vm, NS_A, ["tc", "-j", "-s", "qdisc", "show", "dev", VETH_A])
-    queues = [queue["packets"] for queue in json.loads(result.stdout) if queue["kind"] != "mq"]
-    assert len(queues) == 16
-    # Neighbor discovery may add a packet to any queue.
-    assert max(queues) >= sum("module -> peer" in line for line in peer.transcript) >= 7
+    def queues(field):
+        result = run_in_netns(vm, NS_A, ["tc", "-j", "-s", "qdisc", "show", "dev", VETH_A])
+        values = {queue["parent"]: queue[field] for queue in json.loads(result.stdout) if queue["kind"] != "mq"}
+        assert sorted(values) == sorted(classes)
+        return values
+
+    control_queue = {}
+    for peer in (first, second):
+        before = queues("packets")
+        peer.open(4095)
+        for _ in range(5):
+            peer.send_data(b"inbound")
+            peer.expect("ack")
+        after = queues("packets")
+        # Neighbor discovery may add a packet to any queue.
+        control_queue[peer] = max(classes, key=lambda name: after[name] - before[name])
+        assert after[control_queue[peer]] - before[control_queue[peer]] >= 6
+
+    # For a connected socket, the stack remembers the queue of the last packet as
+    # long as others are waiting.
+    app.connect()
+    plugs = [f"tc qdisc add dev {VETH_A} parent {name} plug limit 1000000" for name in classes]
+    run_in_netns(vm, NS_A, ["sh", "-c", " && ".join(plugs)])
+    for _ in range(3):
+        app.send(b"outbound", to=first.local)
+        app.send(b"outbound", to=second.local)
+    waiting = queues("qlen")
+    expected = 6 if control_queue[first] == control_queue[second] else 3
+    assert waiting[control_queue[first]] >= expected and waiting[control_queue[second]] >= expected, waiting
+
+
+def test_payload_occupies_the_send_buffer(family_link, vm):
+    """A slow device must hold back the application, not collect everything it sends."""
+    app, peer = family_link()
+    peer.open(4095)
+
+    def plug(*command):
+        run_in_netns(vm, NS_A, ["tc", "qdisc", *command])
+
+    plug("add", "dev", VETH_A, "root", "plug", "limit", "1000000")
+    for payload, gso in ((b"x" * 1000, None), (b"y" * 3000, 1000)):
+        plug("change", "dev", VETH_A, "root", "plug", "block")
+        assert app.unsent() == 0
+        app.send(payload, gso=gso)
+        assert app.unsent() >= len(payload)
+        plug("change", "dev", VETH_A, "root", "plug", "release_indefinite")
+        for start in range(0, len(payload), 1000):
+            peer.expect("ack", payload[start : start + 1000])
+        assert app.unsent() == 0

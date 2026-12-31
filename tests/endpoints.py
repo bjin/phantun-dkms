@@ -50,6 +50,14 @@ class UdpSocket:
             "udp_send", id=self.id, addr=remote.addr, port=remote.port, payloads=texts, gso=gso, zerocopy=zerocopy
         )
 
+    def connect(self):
+        """Only receive from the remote endpoint, and let the stack cache what it knows about the path."""
+        self.agent.call("udp_connect", id=self.id, addr=self.remote.addr, port=self.remote.port)
+
+    def unsent(self):
+        """Return how many bytes of the send buffer are in use, including the kernel's overhead."""
+        return self.agent.call("udp_unsent", id=self.id)
+
     def expect(self, *payloads, timeout=10):
         """The next datagrams must be exactly these, in this order, from the remote endpoint."""
         received = self.agent.call("udp_recv", id=self.id, count=len(payloads), timeout=timeout)

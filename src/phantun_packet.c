@@ -662,18 +662,21 @@ static void pht_set_gso_type(struct sk_buff *skb, const struct pht_l4_view *view
     shinfo->gso_segs = pht_datagram_count(skb, view);
 }
 
-/* Turn an outbound UDP packet, whose socket has been detached, into the fake-TCP
- * packet that carries its payload. The payload stays where it is, and the new
- * headers replace everything in front of it, including IPv4 options and IPv6
- * extension headers. A UDP GSO skb becomes a TCP one. The stack numbers the IPv4
- * IDs of its segments from zero, the ID of all other fake-TCP packets.
+/* Turn an outbound UDP packet into the fake-TCP packet that carries its payload.
+ * The payload stays where it is, and the new headers replace everything in front
+ * of it, including IPv4 options and IPv6 extension headers. A UDP GSO skb becomes
+ * a TCP one. The stack numbers the IPv4 IDs of its segments from zero, the ID of
+ * all other fake-TCP packets.
  *
  * The result has to pass for a newly generated packet, so nothing may stay that
  * describes the UDP one: route, conntrack entry, encapsulation offsets, the hash
  * of an inner flow, the delivery time, or the permission to fragment. @meta has
  * what is meant to be propagated. Only the flags in skb_shared_info stay, because
- * other skbs can share it. Requests for transmit timestamps have no effect without
- * a socket.
+ * other skbs can share it.
+ *
+ * The packet still belongs to its socket until it has left the host, for TCP inside
+ * a tunnel to the inner one. Without that, neither the send buffer nor TCP small
+ * queues would limit how much a sender puts into the queue of a slow device.
  *
  * @view describes @skb on entry, and its header pointers are invalid on return.
  * The caller keeps @skb on failure.
@@ -705,6 +708,11 @@ int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
     skb_set_dst_pending_confirm(skb, 0);
     SKB_RESET_DELIVERY_TIME_COMPAT(skb);
     skb->encapsulation = 0;
+    /* Select the transmit queue by the hash, even if the socket has used another one.
+     * Several connections inside a tunnel would otherwise spread one fake-TCP flow
+     * over several queues, and reorder it.
+     */
+    skb->ooo_okay = 1;
     memset(skb->cb, 0, sizeof(skb->cb));
     if (skb_is_gso(skb))
         pht_set_gso_type(skb, view, view->family == AF_INET6 ? SKB_GSO_TCPV6 : SKB_GSO_TCPV4);

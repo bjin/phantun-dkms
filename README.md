@@ -458,6 +458,11 @@ and `udp_packets_dropped`. For UDP GSO, the cap applies to each datagram, not th
 entire superframe. A superframe otherwise stays one packet for firewall rules and
 route-cache counters, like a TCP one.
 
+Like ordinary UDP, a payload counts against the application's send buffer until it
+has left the host. Owner matches of firewall rules (`meta skuid`) and security
+modules see the application as the sender of its fake-TCP packet. Packets that the
+module generates on its own have no owner.
+
 A smaller path MTU can impose a lower usable limit; a jumbo MTU does not raise
 these caps. Budget the application's encapsulation headers as well when setting
 a tunnel MTU.

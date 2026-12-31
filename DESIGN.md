@@ -831,7 +831,7 @@ The module does not change host source-validation policy; deployments must use l
 
 ### 8.5 Generated fake-TCP transmission
 
-Established payloads travel in the skb of the UDP packet. Its payload stays in place, and new headers replace everything in front of it, including IPv4 options and IPv6 extension headers. The skb is detached from its socket first, which releases the socket's send buffer. Everything else that describes the UDP packet is reset, so that the result does not differ from a newly built packet: route, conntrack entry, encapsulation offsets, the delivery time, and the permission to fragment. The buffer is only reallocated if it has too little headroom or is shared; ordinary UDP sockets reserve less than fake TCP needs, WireGuard more. Other fake-TCP packets are built from scratch.
+Established payloads travel in the skb of the UDP packet. Its payload stays in place, and new headers replace everything in front of it, including IPv4 options and IPv6 extension headers. Like any packet, it belongs to the sending socket until it has left the host, so that the socket's send buffer, or TCP small queues for a connection inside a tunnel, limits how much waits in the queue of a slow device. Only packets of other than internet sockets, such as a tap device's, are detached. Everything else that describes the UDP packet is reset, so that the result does not differ from a newly built packet: route, conntrack entry, encapsulation offsets, the delivery time, and the permission to fragment. The buffer is only reallocated if it has too little headroom or is shared; ordinary UDP sockets reserve less than fake TCP needs, WireGuard more. Other fake-TCP packets are built from scratch.
 
 A packet from an encapsulating device such as VXLAN can carry another packet whose checksum is left to the network card. The card only gets to know about the fake-TCP checksum, so the module completes the inner one first.
 
@@ -841,7 +841,7 @@ For all of them:
 - emit generated fake TCP as conntrack-untracked (`IP_CT_UNTRACKED`) before local output so conntrack never tracks the half-visible fake-TCP exchange
 - transmit via the normal family-specific local output path (`ip_local_out` / `ip6_local_out` style)
 - apply the selected per-packet transmit metadata before routing and local output
-- set the skb hash, which selects transmit queues and fair-queueing buckets, to one value per tuple; the stack takes it from the socket for ordinary TCP, and would have to dissect every packet otherwise
+- set the skb hash, which selects transmit queues and fair-queueing buckets, to one value per tuple; the stack takes it from the socket for ordinary TCP, and would have to dissect every packet otherwise. The queue that the stack remembers for a payload's socket is ignored, because connections inside a tunnel would spread one fake-TCP flow over several queues
 
 Because `LOCAL_OUT` steals UDP, not TCP, module-generated fake TCP does not need a complex self-bypass path.
 

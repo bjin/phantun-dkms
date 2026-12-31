@@ -573,9 +573,6 @@ phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pa
         return PHT_SEND_DROPPED;
     }
 
-    /* The socket is done with its datagram. Tell it before taking locks. */
-    skb_orphan(skb);
-
     /* Reserve sequence space before emitting so concurrent local senders stay
      * ordered. Stale-generation and terminal failures roll the reservation back
      * when safe; transient local pressure consumes the sequence range exactly
@@ -1154,6 +1151,12 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
         kfree_skb(skb);
         return NF_STOLEN;
     }
+    /* IPv6 output takes any owner for an internet socket, except in the transmit
+     * function of a virtual device. A packet that came from there, such as a tap
+     * device's, may leave the half-open queue in another context.
+     */
+    if (skb->sk && skb->sk->sk_family != AF_INET && skb->sk->sk_family != AF_INET6)
+        skb_orphan(skb);
 
     phantun_local_out_dispatch(&ctx, skb);
     return NF_STOLEN;

@@ -17,6 +17,7 @@ import socket
 import struct
 import subprocess
 import sys
+import termios
 import time
 from pathlib import Path
 
@@ -149,6 +150,13 @@ class Agent:
             if zerocopy:
                 self.zerocopy_payloads.append(data)
             sock.sendmsg([data], control, MSG_ZEROCOPY if zerocopy else 0, (addr, port))
+
+    def op_udp_connect(self, id, addr, port):
+        self.files[id].connect((addr, port))
+
+    def op_udp_unsent(self, id):
+        """Return the memory of packets that count against the socket's send buffer."""
+        return struct.unpack("@i", fcntl.ioctl(self.files[id], termios.TIOCOUTQ, bytes(4)))[0]
 
     def op_udp_recv(self, id, count, timeout):
         """Return up to count datagrams; fewer only when the timeout expired."""
