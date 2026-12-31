@@ -81,7 +81,7 @@ Emulating two machines and a network in one VM invites results that no real netw
 - Compare the tunnels with each other, not with results from other machines. Both hosts, the wire and WireGuard's encryption for both sides share six cores.
 - All tunnels are measured with one flow, or two for UDP. The number of cores used per flow differs between tunnels, but scaling to many flows is not covered.
 - Results are only valid without overload. The queue that stands in for the network card's receive ring is also used for UDP that phantun-dkms has decoded. If more arrives than the receiver can handle, it therefore drops packets that it has already processed. A real card would drop them earlier.
-- Without a tunnel and with Mimic, the sender limits the UDP rate: `iperf3` cannot send fast enough to cause losses.
+- Without a tunnel, with phantun-dkms and with Mimic, the sender limits the UDP rate: `iperf3` cannot send fast enough to cause losses.
 - `iperf3 -u` sends in one direction only. In that case phantun-dkms acknowledges every packet or batch that GRO merged, which costs it more than WireGuard traffic does, where the other direction carries the acknowledgements.
 
 ## Working on the hot path
