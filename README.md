@@ -298,6 +298,8 @@ During a fresh handshake, ordinary stale ACK/data (ACK required, optional PSH,
 no SYN/RST/FIN/URG) is silently ignored instead of resetting the tuple and losing
 queued UDP. Exact valid completion still wins. Malformed controls, different
 or misaligned half-open SYNs, and known-tuple RST retain strict reset handling.
+One exception: a misaligned SYN that arrives while waiting for a SYN|ACK is
+answered with RST, but the flow and its queued UDP are kept.
 Duplicate current openers retransmit the same SYNACK. A different SYN in
 `SYN_RCVD` removes the half-open, including its queued UDP; a useful opener can
 retry to create a fresh responder without being quarantined by arrival-order

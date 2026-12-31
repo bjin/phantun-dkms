@@ -55,6 +55,29 @@ def test_misaligned_syn_destroys_responder_flow(family_link, vm, state):
     assert_module_stats(vm, flows_current=0, flows_created=1, tcp_misaligned_syn_rejected=1, replacements_accepted=0)
 
 
+def test_misaligned_syn_keeps_the_initiator_flow(family_link, vm):
+    """DESIGN 7.1: while waiting for a SYN|ACK, rejecting a misaligned SYN does not end the flow."""
+    app, peer = family_link()
+    app.send("queued")
+    syn = peer.expect("syn")
+    # Such a low ISN would win the tie-break if alignment were ignored.
+    peer.send("syn", seq=1)
+    peer.expect("rst|ack")
+    peer.expect_silence()
+    assert_module_stats(
+        vm,
+        flows_current=1,
+        tcp_misaligned_syn_rejected=1,
+        tcp_protocol_rejected=1,
+        collisions_won=0,
+        collisions_lost=0,
+    )
+
+    peer.send("syn|ack", seq=PEER_ISN, ack=syn.seq + 1)
+    peer.expect("ack", "queued", seq=syn.seq + 1, ack=PEER_ISN + 1)
+    assert_module_stats(vm, flows_created=1, flows_established=1, rst_sent=1)
+
+
 def test_fragmented_syn_is_rejected_without_creating_flow(raw_link, vm):
     _, peer = raw_link()
     more_fragments = 0x2000

@@ -617,13 +617,19 @@ Inbound flag priority:
 
 ### 7.1 Immediate `RST` + flow destruction
 
-- bad `SYN` alignment
+- bad `SYN` alignment (in `SYN_SENT` the flow is kept, see below)
 - malformed handshake controls (ordinary stale ACK/data on an existing half-open tuple is an explicit silent exception)
 - impossible flag/state combination
 - oversized inbound payload beyond the translator's supported UDP reinjection size
 - non-`RST` packet for unknown tuple
 
 Peer-only mode keeps this rule: if a packet from a managed remote peer does not match local flow state and is not a valid new bare `SYN`, reject with `RST` instead of silently dropping it.
+
+A misaligned bare `SYN` in `SYN_SENT` is rejected without destroying the flow. It
+cannot come from a valid simultaneous open, so it is answered with `RST|ACK` and
+counted, but does not take part in the collision tie-break. The local open goes on
+with its queued UDP and its retry timer unchanged, and a later valid `SYN|ACK`
+completes it.
 
 ### 7.2 Silent cases
 
