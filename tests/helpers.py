@@ -24,6 +24,14 @@ PORTS_B = (3333, 5555)
 # Not managed by the module: the raw peer is not another module endpoint.
 RAW_PEER_PORT = 45000
 
+# The kernel WireGuard pair of setup_wireguard_pair().
+WG_ADDR_A = "10.10.0.1/24"
+WG_ADDR_B = "10.10.0.2/24"
+WG_PEER_A = "10.10.0.1"
+WG_PEER_B = "10.10.0.2"
+PORT_A = 2222
+PORT_B = 3333
+
 # Default selector and shaping payloads for tests that do not exercise the
 # selector or payload parsing themselves.
 MANAGED_LOCAL_PORTS = "2222,3333,4444,5555"
@@ -514,3 +522,91 @@ def probe_comment(prefix, src_addr, src_port, dst_addr, dst_port):
 
 def flow_tag(src_addr, src_port, dst_addr, dst_port):
     return f"{src_addr}_{src_port}_to_{dst_addr}_{dst_port}".replace(".", "_").replace(":", "_")
+
+
+def guest_keypair(vm):
+    private_key = vm.run(["wg", "genkey"]).stdout.strip()
+    public_key = vm.run(f"printf '%s' {shlex.quote(private_key)} | wg pubkey").stdout.strip()
+    return private_key, public_key
+
+
+def write_guest_secret(vm, path, secret):
+    vm.run(f"umask 077 && printf '%s' {shlex.quote(secret)} > {shlex.quote(path)}")
+
+
+def latest_handshake_timestamp(vm, namespace):
+    res = run_in_netns(vm, namespace, ["wg", "show", "wg0", "latest-handshakes"])
+    parts = res.stdout.strip().split()
+    if len(parts) < 2:
+        return 0
+    return int(parts[1])
+
+
+def wait_for_handshake(vm, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if latest_handshake_timestamp(vm, NS_A) > 0 and latest_handshake_timestamp(vm, NS_B) > 0:
+            return
+        time.sleep(0.5)
+    pytest.fail("WireGuard handshake did not complete on both peers")
+
+
+def setup_wireguard_pair(vm, endpoint_a=NS_ADDR_A, endpoint_b=NS_ADDR_B, persistent_keepalive=1):
+    """Connect wg0 in NS_A and NS_B. Without endpoint_a, NS_B only learns it from NS_A's first packet."""
+    priv_a, pub_a = guest_keypair(vm)
+    priv_b, pub_b = guest_keypair(vm)
+    key_a_path = "/tmp/wg-a.key"
+    key_b_path = "/tmp/wg-b.key"
+
+    write_guest_secret(vm, key_a_path, priv_a)
+    write_guest_secret(vm, key_b_path, priv_b)
+
+    run_in_netns(vm, NS_A, ["ip", "link", "add", "wg0", "type", "wireguard"])
+    run_in_netns(vm, NS_B, ["ip", "link", "add", "wg0", "type", "wireguard"])
+    run_in_netns(vm, NS_A, ["ip", "address", "add", WG_ADDR_A, "dev", "wg0"])
+    run_in_netns(vm, NS_B, ["ip", "address", "add", WG_ADDR_B, "dev", "wg0"])
+
+    run_in_netns(
+        vm,
+        NS_A,
+        [
+            "wg",
+            "set",
+            "wg0",
+            "listen-port",
+            str(PORT_A),
+            "private-key",
+            key_a_path,
+            "peer",
+            pub_b,
+            "allowed-ips",
+            f"{WG_PEER_B}/32",
+            "endpoint",
+            f"{endpoint_b}:{PORT_B}",
+            "persistent-keepalive",
+            str(persistent_keepalive),
+        ],
+    )
+    run_in_netns(
+        vm,
+        NS_B,
+        [
+            "wg",
+            "set",
+            "wg0",
+            "listen-port",
+            str(PORT_B),
+            "private-key",
+            key_b_path,
+            "peer",
+            pub_a,
+            "allowed-ips",
+            f"{WG_PEER_A}/32",
+            *(["endpoint", f"{endpoint_a}:{PORT_A}"] if endpoint_a else []),
+            "persistent-keepalive",
+            str(persistent_keepalive),
+        ],
+    )
+    run_in_netns(vm, NS_A, ["ip", "link", "set", "wg0", "up"])
+    run_in_netns(vm, NS_B, ["ip", "link", "set", "wg0", "up"])
+    return key_a_path, key_b_path
