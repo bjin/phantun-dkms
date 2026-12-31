@@ -63,46 +63,6 @@ void pht_tx_meta_init(struct pht_tx_meta *meta) {
     meta->uid = GLOBAL_ROOT_UID;
 }
 
-static void pht_tx_meta_apply_skb(struct sk_buff *skb, const struct pht_tx_meta *meta) {
-    if (!skb)
-        return;
-
-    skb->mark = meta->mark;
-    skb->priority = meta->priority;
-}
-
-static void pht_tx_meta_apply_ipv4_header(struct sk_buff *skb, const struct pht_tx_meta *meta) {
-    struct iphdr *iph;
-
-    if (!skb)
-        return;
-
-    iph = ip_hdr(skb);
-    if (!iph || iph->tos == meta->v4_tos)
-        return;
-
-    iph->tos = meta->v4_tos;
-    iph->check = 0;
-    ip_send_check(iph);
-}
-
-#if IS_ENABLED(CONFIG_IPV6)
-
-static void pht_tx_meta_apply_ipv6_header(struct sk_buff *skb, const struct pht_tx_meta *meta) {
-    struct ipv6hdr *ip6h;
-
-    if (!skb)
-        return;
-
-    ip6h = ipv6_hdr(skb);
-    if (!ip6h)
-        return;
-
-    ip6h->priority = meta->v6_priority & 0x0f;
-    memcpy(ip6h->flow_lbl, meta->v6_flow_lbl, sizeof(ip6h->flow_lbl));
-}
-#endif
-
 int pht_tx_route_key_init(struct pht_tx_route_key *key, const struct pht_endpoint_pair *ep,
                           const struct pht_tx_meta *meta) {
     if (!key || !ep)
@@ -266,25 +226,6 @@ int pht_tx_fake_tcp_with_dst(struct net *net, struct sk_buff *skb, u8 family,
         kfree_skb(skb);
         return -EAFNOSUPPORT;
     }
-}
-
-static int pht_tx_apply_fake_tcp_meta(struct sk_buff *skb, u8 family,
-                                      const struct pht_tx_meta *meta) {
-    switch (family) {
-    case AF_INET:
-        pht_tx_meta_apply_ipv4_header(skb, meta);
-        break;
-#if IS_ENABLED(CONFIG_IPV6)
-    case AF_INET6:
-        pht_tx_meta_apply_ipv6_header(skb, meta);
-        break;
-#endif
-    default:
-        return -EAFNOSUPPORT;
-    }
-
-    pht_tx_meta_apply_skb(skb, meta);
-    return 0;
 }
 
 /* L3 parsing supplies the final transport protocol and offset. Publish header
@@ -512,12 +453,13 @@ static unsigned int pht_ip_hdr_len(u8 family) {
     return family == AF_INET6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
 }
 
-/* Write the complete IP header of a generated or translated packet, whose
- * network header offset is already set. Any family other than AF_INET6 is laid
- * out as IPv4.
+/* Write the IP header of a generated or translated packet whose network header
+ * offset and length are set. @meta supplies the fields that a transmitted packet
+ * takes from its context. The IPv4 header checksum is left at zero. Any family
+ * other than AF_INET6 is laid out as IPv4.
  */
 static void pht_write_ip_header(struct sk_buff *skb, u8 protocol, const struct pht_addr *saddr,
-                                const struct pht_addr *daddr, unsigned int l4_len) {
+                                const struct pht_addr *daddr, const struct pht_tx_meta *meta) {
     struct iphdr *iph;
 
     if (saddr->family == AF_INET6) {
@@ -526,11 +468,15 @@ static void pht_write_ip_header(struct sk_buff *skb, u8 protocol, const struct p
         skb->protocol = htons(ETH_P_IPV6);
         memset(ip6h, 0, sizeof(*ip6h));
         ip6h->version = 6;
-        ip6h->payload_len = htons(l4_len);
+        ip6h->payload_len = htons(skb->len - sizeof(*ip6h));
         ip6h->nexthdr = protocol;
         ip6h->hop_limit = PHT_V6_DEFAULT_HOP_LIMIT;
         ip6h->saddr = saddr->v6;
         ip6h->daddr = daddr->v6;
+        if (meta) {
+            ip6h->priority = meta->v6_priority & 0x0f;
+            memcpy(ip6h->flow_lbl, meta->v6_flow_lbl, sizeof(ip6h->flow_lbl));
+        }
         return;
     }
 
@@ -539,48 +485,13 @@ static void pht_write_ip_header(struct sk_buff *skb, u8 protocol, const struct p
     memset(iph, 0, sizeof(*iph));
     iph->version = 4;
     iph->ihl = sizeof(*iph) / 4;
+    iph->tos = meta ? meta->v4_tos : 0;
     iph->ttl = PHT_V4_DEFAULT_TTL;
     iph->protocol = protocol;
     iph->frag_off = htons(IP_DF);
-    iph->tot_len = htons(sizeof(*iph) + l4_len);
+    iph->tot_len = htons(skb->len);
     iph->saddr = saddr->v4;
     iph->daddr = daddr->v4;
-    ip_send_check(iph);
-}
-
-/* Allocate a generated packet with a completed IP header and a zero-filled L4
- * header. The region at @payload is uninitialized: the caller must write
- * exactly payload_len bytes there before checksum completion. Callers must
- * first reject unsupported families, for which the payload limits return zero.
- */
-static struct sk_buff *pht_alloc_ip_skb(u8 protocol, const struct pht_addr *saddr,
-                                        const struct pht_addr *daddr, unsigned int l4_hdr_len,
-                                        size_t payload_len, void **payload) {
-    const unsigned int ip_hdr_len = pht_ip_hdr_len(saddr->family);
-    unsigned int l4_len;
-    struct sk_buff *skb;
-
-    if (saddr->family != daddr->family)
-        return NULL;
-    if (payload_len > PHT_MAX_PACKET_LEN - ip_hdr_len - l4_hdr_len)
-        return NULL;
-
-    l4_len = l4_hdr_len + (unsigned int)payload_len;
-    skb = alloc_skb(LL_MAX_HEADER + ip_hdr_len + l4_len, GFP_ATOMIC);
-    if (!skb)
-        return NULL;
-
-    skb_reserve(skb, LL_MAX_HEADER);
-    skb_reset_mac_header(skb);
-    skb_reset_network_header(skb);
-    skb_put(skb, ip_hdr_len + l4_len);
-    skb_set_transport_header(skb, ip_hdr_len);
-    skb->ip_summed = CHECKSUM_NONE;
-    pht_write_ip_header(skb, protocol, saddr, daddr, l4_len);
-    memset(skb_transport_header(skb), 0, l4_hdr_len);
-
-    *payload = skb_transport_header(skb) + l4_hdr_len;
-    return skb;
 }
 
 /* Add the generated packet's pseudo-header to @csum and fold the result. */
@@ -599,21 +510,32 @@ static __sum16 pht_pseudo_header_csum(const struct sk_buff *skb, u8 protocol, __
     return csum_tcpudp_magic(iph->saddr, iph->daddr, l4_len, protocol, csum);
 }
 
-/* The payload region is uninitialized; see pht_alloc_ip_skb(). */
-static struct sk_buff *pht_build_fake_tcp_uninit(const struct pht_endpoint_pair *ep, u32 seq,
-                                                 u32 ack, u8 flags, size_t payload_len,
-                                                 void **payload) {
-    const bool add_wscale = !!(flags & PHT_TCP_FLAG_SYN);
-    const unsigned int tcp_hdr_len = sizeof(struct tcphdr) + (add_wscale ? 4 : 0);
-    struct sk_buff *skb;
+/* Leave the checksum at @check in the L4 header to the device or the stack's
+ * software fallback.
+ */
+static void pht_set_partial_csum(struct sk_buff *skb, u8 protocol, __sum16 *check) {
+    *check = ~pht_pseudo_header_csum(skb, protocol, 0);
+    skb->ip_summed = CHECKSUM_PARTIAL;
+    skb->csum_start = skb_transport_header(skb) - skb->head;
+    skb->csum_offset = (unsigned char *)check - skb_transport_header(skb);
+}
+
+/* Write the headers of a fake-TCP packet at skb->data, in front of its payload,
+ * and apply the transmit metadata. ip_local_out() computes the IPv4 header
+ * checksum.
+ */
+static void pht_write_fake_tcp_headers(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
+                                       u32 seq, u32 ack, u8 flags, unsigned int tcp_hdr_len,
+                                       const struct pht_tx_meta *meta) {
     struct tcphdr *th;
 
-    skb = pht_alloc_ip_skb(IPPROTO_TCP, &ep->local_addr, &ep->remote_addr, tcp_hdr_len, payload_len,
-                           payload);
-    if (!skb)
-        return NULL;
+    skb_reset_mac_header(skb);
+    skb_reset_network_header(skb);
+    skb_set_transport_header(skb, pht_ip_hdr_len(ep->local_addr.family));
+    pht_write_ip_header(skb, IPPROTO_TCP, &ep->local_addr, &ep->remote_addr, meta);
 
     th = tcp_hdr(skb);
+    memset(th, 0, sizeof(*th));
     th->source = ep->local_port;
     th->dest = ep->remote_port;
     th->seq = htonl(seq);
@@ -626,26 +548,10 @@ static struct sk_buff *pht_build_fake_tcp_uninit(const struct pht_endpoint_pair 
     th->psh = !!(flags & PHT_TCP_FLAG_PSH);
     th->ack = !!(flags & PHT_TCP_FLAG_ACK);
     th->urg = !!(flags & PHT_TCP_FLAG_URG);
+    pht_set_partial_csum(skb, IPPROTO_TCP, &th->check);
 
-    if (add_wscale) {
-        u8 *opt = (u8 *)(th + 1);
-
-        opt[0] = TCPOPT_NOP;
-        opt[1] = TCPOPT_WINDOW;
-        opt[2] = TCPOLEN_WINDOW;
-        opt[3] = PHT_TCP_WINDOW_SCALE;
-    }
-    return skb;
-}
-
-/* Leave the checksum at @check in the L4 header to the device or the stack's
- * software fallback.
- */
-static void pht_set_partial_csum(struct sk_buff *skb, u8 protocol, __sum16 *check) {
-    *check = ~pht_pseudo_header_csum(skb, protocol, 0);
-    skb->ip_summed = CHECKSUM_PARTIAL;
-    skb->csum_start = skb_transport_header(skb) - skb->head;
-    skb->csum_offset = (unsigned char *)check - skb_transport_header(skb);
+    skb->mark = meta->mark;
+    skb->priority = meta->priority;
 }
 
 /* Consumes @skb. */
@@ -658,9 +564,7 @@ static int pht_tx_fake_tcp(struct net *net, struct sk_buff *skb, const struct ph
     if (out_ifindex)
         *out_ifindex = 0;
 
-    ret = pht_tx_apply_fake_tcp_meta(skb, ep->local_addr.family, meta);
-    if (!ret)
-        ret = pht_tx_route_key_init(&key, ep, meta);
+    ret = pht_tx_route_key_init(&key, ep, meta);
     if (!ret)
         ret = pht_tx_fake_tcp_route(net, &key, &route);
     if (ret) {
@@ -676,9 +580,13 @@ static int pht_tx_fake_tcp(struct net *net, struct sk_buff *skb, const struct ph
 int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
                       u8 flags, const void *payload, size_t payload_len,
                       const struct pht_tx_meta *meta, int *out_ifindex) {
+    static const u8 wscale_option[] = {TCPOPT_NOP, TCPOPT_WINDOW, TCPOLEN_WINDOW,
+                                       PHT_TCP_WINDOW_SCALE};
+    const unsigned int option_len = flags & PHT_TCP_FLAG_SYN ? sizeof(wscale_option) : 0;
+    const unsigned int tcp_hdr_len = sizeof(struct tcphdr) + option_len;
     unsigned int max_payload_len;
+    unsigned int hdr_len;
     struct sk_buff *skb;
-    void *skb_payload;
 
     if (!ep || (payload_len && !payload))
         return -EINVAL;
@@ -688,54 +596,61 @@ int pht_emit_fake_tcp(struct net *net, const struct pht_endpoint_pair *ep, u32 s
     if (payload_len > max_payload_len)
         return -EMSGSIZE;
 
-    skb = pht_build_fake_tcp_uninit(ep, seq, ack, flags, payload_len, &skb_payload);
+    hdr_len = pht_ip_hdr_len(ep->local_addr.family) + tcp_hdr_len;
+    skb = alloc_skb(LL_MAX_HEADER + hdr_len + payload_len, GFP_ATOMIC);
     if (!skb)
         return -ENOMEM;
 
+    skb_reserve(skb, LL_MAX_HEADER + hdr_len);
     if (payload_len)
-        memcpy(skb_payload, payload, payload_len);
-    pht_set_partial_csum(skb, IPPROTO_TCP, &tcp_hdr(skb)->check);
+        skb_put_data(skb, payload, payload_len);
+    skb_push(skb, hdr_len);
+    memcpy(skb->data + hdr_len - option_len, wscale_option, option_len);
+    pht_write_fake_tcp_headers(skb, ep, seq, ack, flags, tcp_hdr_len, meta);
     return pht_tx_fake_tcp(net, skb, ep, meta, out_ifindex);
 }
 
-int pht_prepare_fake_tcp_ack_payload_from_skb(const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                              const struct sk_buff *src,
-                                              unsigned int payload_offset, size_t payload_len,
-                                              const struct pht_tx_meta *meta,
-                                              struct sk_buff **out_skb) {
-    unsigned int max_payload_len;
-    struct sk_buff *skb;
-    void *payload;
-    int ret = 0;
+/* Turn an outbound UDP packet, whose socket has been detached, into the fake-TCP
+ * packet that carries its payload. The payload stays where it is, and the new
+ * headers replace everything in front of it, including IPv4 options and IPv6
+ * extension headers.
+ *
+ * The result has to pass for a newly generated packet, so nothing may stay that
+ * describes the UDP one: route, conntrack entry, encapsulation offsets, the hash
+ * of an inner flow, the delivery time, or the permission to fragment. @meta has
+ * what is meant to be propagated. Only the flags in skb_shared_info stay, because
+ * other skbs can share it. Requests for transmit timestamps have no effect without
+ * a socket.
+ *
+ * @view describes @skb on entry, and its header pointers are invalid on return.
+ * The caller keeps @skb on failure.
+ */
+int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
+                        const struct pht_l4_view *view, u32 seq, u32 ack,
+                        const struct pht_tx_meta *meta) {
+    const unsigned int hdr_len = pht_ip_hdr_len(view->family) + sizeof(struct tcphdr);
+    const struct dst_entry *dst = skb_dst(skb);
+    unsigned int headroom = dst ? LL_RESERVED_SPACE(dst->dev) : LL_MAX_HEADER;
 
-    if (out_skb)
-        *out_skb = NULL;
-    if (!ep || !out_skb)
-        return -EINVAL;
-    if (payload_len && !src)
-        return -EINVAL;
-    max_payload_len = pht_fake_tcp_max_payload_len(ep->local_addr.family);
-    if (!max_payload_len)
-        return -EAFNOSUPPORT;
-    if (payload_len > max_payload_len)
-        return -EMSGSIZE;
-
-    skb = pht_build_fake_tcp_uninit(ep, seq, ack, PHT_TCP_FLAG_ACK, payload_len, &payload);
-    if (!skb)
+    /* Sockets reserve just enough for the UDP packet. Make room for the link
+     * layer as well, or the IP layer has to reallocate the buffer once more.
+     */
+    if (hdr_len > view->payload_offset)
+        headroom += hdr_len - view->payload_offset;
+    if (pskb_trim(skb, view->payload_offset + view->payload_len) || skb_cow_head(skb, headroom))
         return -ENOMEM;
 
-    if (payload_len)
-        ret = skb_copy_bits(src, payload_offset, payload, (int)payload_len);
-    if (!ret) {
-        pht_set_partial_csum(skb, IPPROTO_TCP, &tcp_hdr(skb)->check);
-        ret = pht_tx_apply_fake_tcp_meta(skb, ep->local_addr.family, meta);
-    }
-    if (ret) {
-        kfree_skb(skb);
-        return ret;
-    }
+    skb_scrub_packet(skb, true);
+    skb_clear_hash(skb);
+    skb_set_queue_mapping(skb, 0);
+    skb_set_dst_pending_confirm(skb, 0);
+    SKB_RESET_DELIVERY_TIME_COMPAT(skb);
+    skb->encapsulation = 0;
+    memset(skb->cb, 0, sizeof(skb->cb));
 
-    *out_skb = skb;
+    __skb_pull(skb, view->payload_offset);
+    __skb_push(skb, hdr_len);
+    pht_write_fake_tcp_headers(skb, ep, seq, ack, PHT_TCP_FLAG_ACK, sizeof(struct tcphdr), meta);
     return 0;
 }
 
@@ -779,7 +694,9 @@ static int pht_fake_tcp_to_udp(struct sk_buff *skb, const struct pht_endpoint_pa
     __skb_pull(skb, shift);
     skb_reset_network_header(skb);
     skb_set_transport_header(skb, ip_hdr_len);
-    pht_write_ip_header(skb, IPPROTO_UDP, &ep->remote_addr, &ep->local_addr, udp_len);
+    pht_write_ip_header(skb, IPPROTO_UDP, &ep->remote_addr, &ep->local_addr, NULL);
+    if (view->family == AF_INET)
+        ip_send_check(ip_hdr(skb));
 
     uh = udp_hdr(skb);
     uh->source = ep->remote_port;

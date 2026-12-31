@@ -5,6 +5,7 @@ import socket
 
 import pytest
 
+from endpoints import RawPeer, UdpSocket
 from guest import wire
 from helpers import (
     NS6_ADDR_A,
@@ -453,3 +454,39 @@ def test_batches_and_single_packets_stay_in_order(family_link, vm):
         *("single 2", "batch 2a", "batch 2b"),
         "single 3",
     )
+
+
+@pytest.mark.parametrize("cap", [1, 1440], ids=["short", "long"])
+def test_outbound_packet_layouts(family_link, vm, cap):
+    """The module replaces the headers in the application's packet, whatever is in front of the payload."""
+    app, peer = family_link()
+    peer.open(4095)
+    payload = bytes(range(65, 91)) * 60
+    payload = payload[:cap]
+    app.send(payload)
+    peer.expect("ack", payload, seq=peer.ack)
+    app.send(payload, zerocopy=True)
+    peer.expect("ack", payload, seq=peer.ack + cap)
+    app.send(payload * 3, gso=cap)
+    for index in range(2, 5):
+        peer.expect("ack", payload, seq=peer.ack + index * cap)
+    app.close()
+
+    app = UdpSocket(vm, peer.module, peer.local, header_options=True)
+    app.send(payload)
+    peer.expect("ack", payload, seq=peer.ack + 5 * cap)
+    peer.expect_silence()
+    assert_module_stats(vm, udp_packets_dropped=0, rst_sent=0)
+
+
+def test_queued_packet_layouts(family_link, vm):
+    """A datagram that waited for the handshake is translated like any other."""
+    _, peer = family_link()
+    app = UdpSocket(vm, peer.module._replace(port=PORTS_A[1]), peer.local, header_options=True)
+    peer = RawPeer(vm, peer.local, peer.module._replace(port=PORTS_A[1]))
+    payload = b"0123456789" * 140
+    app.send(payload, zerocopy=True)
+    peer.accept(4095, final_payload=payload)
+    app.send(payload)
+    peer.expect("ack", payload, seq=peer.ack)
+    assert_module_stats(vm, udp_packets_queued=1, udp_packets_dropped=0, rst_sent=0)

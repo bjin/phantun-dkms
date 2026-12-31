@@ -31,6 +31,11 @@ SO_RCVBUFFORCE = 33
 SO_TIMESTAMPNS = 35
 SOL_UDP = 17
 UDP_SEGMENT = 103
+SO_ZEROCOPY = 60
+MSG_ZEROCOPY = 0x4000000
+IP_OPTIONS = 4
+IPV6_DSTOPTS = 59
+IPV6_DONTFRAG = 62
 SOL_PACKET = 263
 PACKET_VNET_HDR = 15
 VIRTIO_NET_HDR_F_NEEDS_CSUM = 1
@@ -76,6 +81,8 @@ class Agent:
     def __init__(self):
         self.files = {}
         self.next_id = 0
+        # Payloads that packets may still refer to, see op_udp_send().
+        self.zerocopy_payloads = []
 
     def add(self, file):
         self.next_id += 1
@@ -86,6 +93,7 @@ class Agent:
         """Close all other files and kill leftover scenarios: both would keep namespaces alive."""
         for id in [id for id in self.files if id != keep]:
             self.op_close(id)
+        self.zerocopy_payloads.clear()
         for process in Path("/proc").glob("[0-9]*"):
             try:
                 if SCENARIOS in (process / "cmdline").read_bytes().split(b"\0"):
@@ -98,7 +106,8 @@ class Agent:
 
     # UDP application sockets
 
-    def op_udp_open(self, ns, addr, port, device=None, mark=None, tos=None):
+    def op_udp_open(self, ns, addr, port, device=None, mark=None, tos=None, header_options=False):
+        """header_options adds 40 bytes of IPv4 options, or 32 bytes of IPv6 destination options."""
         ipv6 = ":" in addr
         with Namespace(ns):
             sock = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM)
@@ -111,14 +120,32 @@ class Agent:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_TCLASS, tos)
             else:
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, tos)
+        if header_options and ipv6:
+            sock.setsockopt(socket.IPPROTO_IPV6, IPV6_DSTOPTS, bytes([0, 3, 1, 28]) + bytes(28))
+        elif header_options:
+            sock.setsockopt(socket.IPPROTO_IP, IP_OPTIONS, b"\x01" * 40)
         sock.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 8 << 20)
         sock.bind((addr, port))
         return self.add(sock)
 
-    def op_udp_send(self, id, addr, port, payloads, gso=None):
+    def op_udp_send(self, id, addr, port, payloads, gso=None, zerocopy=False):
+        """With zerocopy, the payload is not in the packet's linear buffer, but in this process's memory.
+
+        It has to stay unchanged there for as long as the packet exists, e.g. in the
+        module's handshake queue. Keep it until the test is over.
+        """
+        sock = self.files[id]
         control = [(SOL_UDP, UDP_SEGMENT, struct.pack("@H", gso))] if gso else []
+        if ":" in addr:
+            # This is the default, but Linux 6.14 only fragments if told so.
+            control.append((socket.IPPROTO_IPV6, IPV6_DONTFRAG, struct.pack("@i", 0)))
+        if zerocopy:
+            sock.setsockopt(socket.SOL_SOCKET, SO_ZEROCOPY, 1)
         for payload in payloads:
-            self.files[id].sendmsg([payload.encode("latin-1")], control, 0, (addr, port))
+            data = payload.encode("latin-1")
+            if zerocopy:
+                self.zerocopy_payloads.append(data)
+            sock.sendmsg([data], control, MSG_ZEROCOPY if zerocopy else 0, (addr, port))
 
     def op_udp_recv(self, id, count, timeout):
         """Return up to count datagrams; fewer only when the timeout expired."""

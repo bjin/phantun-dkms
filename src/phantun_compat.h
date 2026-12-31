@@ -60,6 +60,15 @@
     __skb_gso_segment((skb), (features), (tx_path))
 #endif
 
+/* Since Linux 5.18, a delivery time has a clock type, which must not outlast it.
+ * The type passed here has no effect together with a zero time.
+ */
+#ifdef HAVE_SKB_SET_DELIVERY_TIME
+#define SKB_RESET_DELIVERY_TIME_COMPAT(skb) skb_set_delivery_time((skb), 0, 0)
+#else
+#define SKB_RESET_DELIVERY_TIME_COMPAT(skb) ((void)((skb)->tstamp = 0))
+#endif
+
 /* dst_rt6_info() was added after the oldest supported IPv6 kernels. Older
  * kernels embed struct dst_entry at offset 0 in struct rt6_info and open-code
  * the same cast in their IPv6 route helpers.

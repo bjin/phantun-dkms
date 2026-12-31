@@ -173,11 +173,9 @@ int pht_tx_fake_tcp_route(struct net *net, const struct pht_tx_route_key *key,
                           struct pht_tx_route_result *route);
 int pht_tx_fake_tcp_with_dst(struct net *net, struct sk_buff *skb, u8 family,
                              struct dst_entry *dst);
-int pht_prepare_fake_tcp_ack_payload_from_skb(const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                              const struct sk_buff *src,
-                                              unsigned int payload_offset, size_t payload_len,
-                                              const struct pht_tx_meta *meta,
-                                              struct sk_buff **out_skb);
+int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
+                        const struct pht_l4_view *view, u32 seq, u32 ack,
+                        const struct pht_tx_meta *meta);
 
 int pht_parse_ipv4_udp(struct sk_buff *skb, struct pht_l4_view *view);
 int pht_parse_ipv4_transport(struct sk_buff *skb, struct pht_l4_view *view);

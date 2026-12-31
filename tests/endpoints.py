@@ -34,7 +34,7 @@ def show(payloads):
 class UdpSocket:
     """Application socket at one endpoint, talking to a fixed remote endpoint.
 
-    Options are passed to the agent: device, mark, tos.
+    Options are passed to the agent: device, mark, tos, header_options.
     """
 
     def __init__(self, vm, local, remote, **options):
@@ -42,11 +42,13 @@ class UdpSocket:
         self.remote = remote
         self.id = self.agent.call("udp_open", ns=local.namespace, addr=local.addr, port=local.port, **options)
 
-    def send(self, *payloads, to=None, gso=None):
+    def send(self, *payloads, to=None, gso=None, zerocopy=False):
         """Send datagrams, or superframes that UDP GSO splits into gso bytes each."""
         remote = to or self.remote
         texts = [as_bytes(payload).decode("latin-1") for payload in payloads]
-        self.agent.call("udp_send", id=self.id, addr=remote.addr, port=remote.port, payloads=texts, gso=gso)
+        self.agent.call(
+            "udp_send", id=self.id, addr=remote.addr, port=remote.port, payloads=texts, gso=gso, zerocopy=zerocopy
+        )
 
     def expect(self, *payloads, timeout=10):
         """The next datagrams must be exactly these, in this order, from the remote endpoint."""

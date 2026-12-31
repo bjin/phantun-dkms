@@ -528,8 +528,7 @@ static bool phantun_response_enabled(void) {
 }
 
 /* Outcome of handing one UDP datagram to an established generation. Callers do
- * no accounting. Whoever owns the UDP skb consumes it after EMITTED and frees it
- * as a drop otherwise.
+ * no accounting.
  */
 enum phantun_send_result {
     PHT_SEND_EMITTED,
@@ -544,13 +543,15 @@ enum phantun_send_result {
     PHT_SEND_FATAL,
 };
 
-/* @immediate means LOCAL_OUT is sending its current datagram rather than
+/* Consumes @skb, which @view describes.
+ *
+ * @immediate means LOCAL_OUT is sending its current datagram rather than
  * replaying a queued one. Only then does @meta become the flow's local_tx_meta,
  * and only then is a fatal failure reported to the peer with a RST.
  */
 static enum phantun_send_result
 phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
-                             const struct pht_l4_view *view, const struct sk_buff *skb,
+                             const struct pht_l4_view *view, struct sk_buff *skb,
                              const struct pht_tx_meta *meta, bool immediate) {
     u32 local_seq_window_start;
     bool stale_generation;
@@ -562,8 +563,12 @@ phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pa
 
     if (view->payload_len > pht_fake_tcp_max_payload_len(view->family)) {
         phantun_account_udp_oversized();
+        kfree_skb(skb);
         return PHT_SEND_DROPPED;
     }
+
+    /* The socket is done with its datagram. Tell it before taking locks. */
+    skb_orphan(skb);
 
     /* Reserve sequence space before emitting so concurrent local senders stay
      * ordered. Stale-generation and terminal failures roll the reservation back
@@ -580,6 +585,7 @@ phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pa
     if (flow->state != PHT_FLOW_STATE_ESTABLISHED) {
         spin_unlock_bh(&flow->lock);
         spin_unlock_bh(&flow->tx_lock);
+        kfree_skb(skb);
         return PHT_SEND_DROPPED;
     }
     if (immediate)
@@ -591,8 +597,7 @@ phantun_send_established_udp(struct pht_flow *flow, const struct pht_endpoint_pa
     phantun_flow_refresh_local_seq_window_locked(flow);
     spin_unlock_bh(&flow->lock);
 
-    ret = pht_flow_emit_established_payload(flow, ep, seq, ack, skb, view->payload_offset,
-                                            view->payload_len, meta, &ifindex);
+    ret = pht_flow_emit_established_payload(flow, ep, seq, ack, skb, view, meta, &ifindex);
     if (!ret) {
         spin_lock_bh(&flow->lock);
         if (flow->state == PHT_FLOW_STATE_ESTABLISHED) {
@@ -662,7 +667,6 @@ static int phantun_send_rstack(struct net *net, const struct pht_endpoint_pair *
  * established, so nothing can be queued behind it.
  */
 static enum phantun_send_result phantun_flush_queued_udp(struct pht_flow *flow) {
-    enum phantun_send_result result;
     struct sk_buff *queued_skb;
     struct pht_l4_view qview;
     struct pht_endpoint_pair qep;
@@ -690,16 +694,7 @@ static enum phantun_send_result phantun_flush_queued_udp(struct pht_flow *flow) 
 
     phantun_view_endpoints(&qview, false, &qep);
     qep.scope_ifindex = flow->endpoints.scope_ifindex;
-    result = phantun_send_established_udp(flow, &qep, &qview, queued_skb, &meta, false);
-
-    /* The payload left the box as fake TCP; freeing the original UDP skb is
-     * consumption, not a drop, so keep it out of drop monitors.
-     */
-    if (result == PHT_SEND_EMITTED)
-        consume_skb(queued_skb);
-    else
-        kfree_skb(queued_skb);
-    return result;
+    return phantun_send_established_udp(flow, &qep, &qview, queued_skb, &meta, false);
 }
 
 enum phantun_rx_action_kind {
@@ -891,14 +886,7 @@ static struct sk_buff *phantun_local_out_live_flow(const struct phantun_local_ou
     enum pht_flow_queue_result queued;
 
     if (state_now == PHT_FLOW_STATE_ESTABLISHED) {
-        /* Freeing the original UDP skb after its payload was emitted as
-         * fake TCP is consumption, not a drop.
-         */
-        if (phantun_send_established_udp(flow, &ctx->ep, &ctx->view, skb, &ctx->tx_meta, true) ==
-            PHT_SEND_EMITTED)
-            consume_skb(skb);
-        else
-            kfree_skb(skb);
+        phantun_send_established_udp(flow, &ctx->ep, &ctx->view, skb, &ctx->tx_meta, true);
         return NULL;
     }
 
@@ -1129,6 +1117,15 @@ unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_
     if (ret) {
         phantun_account_udp_translation_failure();
         pht_pr_warn_rl("failed to confirm outbound UDP conntrack before translation: %d\n", ret);
+        kfree_skb(skb);
+        return NF_STOLEN;
+    }
+
+    /* The half-open queue can keep the skb longer than its route lives, if that was
+     * attached without a reference.
+     */
+    if (skb_dst(skb) && !skb_dst_force(skb)) {
+        phantun_account_udp_translation_failure();
         kfree_skb(skb);
         return NF_STOLEN;
     }

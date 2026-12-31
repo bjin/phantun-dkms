@@ -790,37 +790,31 @@ static bool pht_flow_tx_cache_generation_matches_locked(const struct pht_flow *f
 }
 
 int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
-                                      u32 seq, u32 ack, const struct sk_buff *src,
-                                      unsigned int payload_offset, size_t payload_len,
+                                      u32 seq, u32 ack, struct sk_buff *skb,
+                                      const struct pht_l4_view *view,
                                       const struct pht_tx_meta *meta, int *out_ifindex) {
     struct pht_tx_route_result route;
     struct pht_tx_route_key key;
     struct dst_entry *old_dst = NULL;
     struct dst_entry *send_dst;
-    struct sk_buff *skb;
     struct net *net;
     int ifindex = 0;
     int ret;
 
     if (out_ifindex)
         *out_ifindex = 0;
-    if (!flow || !ep)
-        return -EINVAL;
     net = flow->table->net;
 
-    ret = pht_prepare_fake_tcp_ack_payload_from_skb(ep, seq, ack, src, payload_offset, payload_len,
-                                                    meta, &skb);
-    if (ret)
-        return ret;
-
-    ret = pht_tx_route_key_init(&key, ep, meta);
+    ret = pht_udp_to_fake_tcp(skb, ep, view, seq, ack, meta);
+    if (!ret)
+        ret = pht_tx_route_key_init(&key, ep, meta);
     if (ret) {
         kfree_skb(skb);
         return ret;
     }
 
     /* The local-out caller resolved @flow from @ep before reserving sequence
-     * space. Recheck after skb construction and after lookup publication so a
+     * space. Recheck after the translation and after lookup publication so a
      * racing teardown or future tuple-mismatched caller drops this packet as a
      * stale generation instead of publishing a dst under the wrong flow.
      */

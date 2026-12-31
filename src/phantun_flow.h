@@ -309,9 +309,10 @@ void pht_flow_discard(struct pht_flow *flow);
 
 void pht_flow_get(struct pht_flow *flow);
 void pht_flow_put(struct pht_flow *flow);
+/* Send the payload of the UDP packet described by @view as fake TCP. Consumes @skb. */
 int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
-                                      u32 seq, u32 ack, const struct sk_buff *src,
-                                      unsigned int payload_offset, size_t payload_len,
+                                      u32 seq, u32 ack, struct sk_buff *skb,
+                                      const struct pht_l4_view *view,
                                       const struct pht_tx_meta *meta, int *out_ifindex);
 void pht_flow_touch_inbound(struct pht_flow *flow);
 

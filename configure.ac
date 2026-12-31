@@ -564,6 +564,55 @@ AS_IF([test "x$ac_cv_have_dst_rt6_info" = xyes], [
   )
 ])
 
+AC_CACHE_CHECK([for skb_set_delivery_time], [ac_cv_have_skb_set_delivery_time], [
+  conftest_dir="$ac_pwd/conftest-kbuild-$$"
+
+  rm -rf "$conftest_dir" ||
+    AC_MSG_FAILURE([failed to remove $conftest_dir])
+  mkdir -p "$conftest_dir" ||
+    AC_MSG_FAILURE([failed to create $conftest_dir])
+
+  trap 'rm -rf "$conftest_dir"' 0 1 2 15
+
+  cat >"$conftest_dir/Makefile" <<'EOF'
+obj-m := conftest.o
+EOF
+
+  cat >"$conftest_dir/conftest.c" <<'EOF'
+#include <linux/module.h>
+#include <linux/skbuff.h>
+
+static int conftest_skb_set_delivery_time(void)
+{
+    struct sk_buff *skb = NULL;
+
+    skb_set_delivery_time(skb, 0, 0);
+    return 0;
+}
+
+module_init(conftest_skb_set_delivery_time);
+MODULE_LICENSE("GPL");
+EOF
+
+  if ${MAKE-make} -C "$KDIR" M="$conftest_dir" modules \
+      >"$conftest_dir/build.log" 2>&1; then
+    ac_cv_have_skb_set_delivery_time=yes
+  else
+    cat "$conftest_dir/build.log" >&5
+    ac_cv_have_skb_set_delivery_time=no
+  fi
+
+  rm -rf "$conftest_dir"
+  trap - 0 1 2 15
+])
+
+AS_IF([test "x$ac_cv_have_skb_set_delivery_time" = xyes], [
+  AC_DEFINE(
+    [HAVE_SKB_SET_DELIVERY_TIME], [1],
+    [Define to 1 if skb_set_delivery_time is available]
+  )
+])
+
 AC_CACHE_CHECK([for nf_defrag_ipv4_disable], [ac_cv_have_nf_defrag_ipv4_disable], [
   conftest_dir="$ac_pwd/conftest-kbuild-$$"
 

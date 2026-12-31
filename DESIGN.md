@@ -701,13 +701,13 @@ current-generation window check (`remote_seq_window_start..ack` /
 Behavior:
 
 - reject selector-owned non-unicast destinations after the loopback exemption and before conntrack confirmation, flow lookup/creation, or queue admission
-- established flow → consume UDP skb, emit fake-TCP skb
+- established flow → turn the UDP skb into a fake-TCP packet in place (8.5) and send it
 - handshaking flow → queue one skb or drop
 - no flow → create initiator flow, queue one skb, send `SYN`
 - zero-payload UDP on an owned tuple is consumed/dropped instead of translated because fake-TCP payload data rides in ACK payloads and has no empty datagram representation
 - outbound UDP GSO superframes are software-segmented before translation; each segment is translated independently and the half-open one-skb queue rule applies per segment
 - if skb already carries conntrack state, confirm original UDP entry before stealing packet so translated inbound replies can match established host-firewall policy
-- copy the outbound UDP packet's transmit metadata to the generated fake-TCP packet
+- keep the outbound UDP packet's transmit metadata for the fake-TCP packet (8.6)
 - original UDP skb is stolen from the stack
 
 Early confirmation preserves the original UDP conntrack identity for stateful
@@ -815,9 +815,10 @@ The module does not change host source-validation policy; deployments must use l
 
 ### 8.5 Generated fake-TCP transmission
 
-For module-generated fake-TCP packets:
+Established payloads travel in the skb of the UDP packet. Its payload stays in place, and new headers replace everything in front of it, including IPv4 options and IPv6 extension headers. The skb is detached from its socket first, which releases the socket's send buffer. Everything else that describes the UDP packet is reset, so that the result does not differ from a newly built packet: route, conntrack entry, encapsulation offsets, the hash of an inner flow, the delivery time, and the permission to fragment. The buffer is only reallocated if it has too little headroom or is shared; ordinary UDP sockets reserve less than fake TCP needs, WireGuard more. Other fake-TCP packets are built from scratch.
 
-- build a new TCP skb
+For all of them:
+
 - set IPv4/TCP or IPv6/TCP headers explicitly; emit the TCP checksum as `CHECKSUM_PARTIAL` with a pseudo-header seed for the device or `skb_checksum_help` to resolve
 - emit generated fake TCP as conntrack-untracked (`IP_CT_UNTRACKED`) before local output so conntrack never tracks the half-visible fake-TCP exchange
 - transmit via the normal family-specific local output path (`ip_local_out` / `ip6_local_out` style)
