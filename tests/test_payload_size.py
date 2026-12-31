@@ -188,17 +188,21 @@ def test_outbound_payload_cap_does_not_depend_on_mtu(family_link, vm):
 
 def test_path_mtu_payload_drop_keeps_established_flow_alive(family_link, vm):
     app, peer = family_link()
+    # The largest payload whose fake-TCP packet fits the MTU. One byte more still
+    # fits as UDP, so the application's own stack never has to fragment it: Linux
+    # 6.14.9 to 6.14.11 refuse to do that for IPv6 and fail the send with EMSGSIZE.
+    cap = 1240 if ":" in peer.module.addr else 1260
     app.send("open")
     peer.accept(PEER_ISN, final_payload="open")
     run_in_netns(vm, NS_A, ["ip", "link", "set", VETH_A, "mtu", "1300"])
     if ":" not in peer.module.addr:
         run_in_netns(vm, NS_A, ["ip", "route", "replace", f"{NS_ADDR_B}/32", "dev", VETH_A, "mtu", "lock", "1300"])
-    app.send("X" * 1350)
+    app.send("X" * (cap + 1))
     peer.expect_silence()
     assert_module_stats(vm, oversized_payloads_dropped=1, flows_current=1)
-    app.send("Y" * 1200)
+    app.send("Y" * cap)
     # DESIGN 7.4: the sequence space of the refused payload is not reused.
-    peer.expect("ack", "Y" * 1200, seq=peer.ack + 1350)
+    peer.expect("ack", "Y" * cap, seq=peer.ack + cap + 1)
     assert_module_stats(vm, flows_created=1, flows_established=1, rst_sent=0)
 
 
