@@ -18,6 +18,7 @@ from helpers import (
     PORTS_B,
     RAW_PEER_PORT,
     VETH_A,
+    VETH_B,
     assert_completed,
     assert_module_stats,
     cleanup_netns_topology,
@@ -344,23 +345,36 @@ def test_bad_tcp_checksum_is_silently_dropped(family_link, vm, flags, payload):
     assert_module_stats(vm, bad_checksum_dropped=1, flows_created=0, rst_sent=0, tcp_protocol_rejected=0)
 
 
+@pytest.mark.parametrize("vlans", [False, True], ids=["untagged", "vlans"])
 @pytest.mark.parametrize("udpcsum", ["udpcsum", "noudpcsum"])
-def test_checksums_inside_vxlan_are_completed(phantun_module, vm, udpcsum):
-    """VXLAN leaves the checksum of the packet it carries to the network card."""
+def test_checksums_inside_vxlan_are_completed(phantun_module, vm, udpcsum, vlans):
+    """VXLAN leaves the checksum of the packet it carries to the network card.
+
+    With VLANs below and inside the tunnel, the packet has less headroom than the
+    TCP header and the link layer need, and the module has to make room first.
+    """
     source, target = 2222, 4444
     # VXLAN chooses either of two source ports.
     load_managed_module(phantun_module, managed_local_ports=f"{source},{source + 1},{target}")
     ensure_netns_topology(vm)
-    inner = {NS_A: "10.99.0.1", NS_B: "10.99.0.2"}
-    for namespace, local, remote in ((NS_A, NS_ADDR_A, NS_ADDR_B), (NS_B, NS_ADDR_B, NS_ADDR_A)):
+
+    def add_vlan(link, name):
+        return f"ip link add link {link} name {name} up type vlan id 5"
+
+    ends = []
+    for namespace, veth, host, peer in ((NS_A, VETH_A, 1, 2), (NS_B, VETH_B, 2, 1)):
+        underlay, overlay = ("below2", "inside2") if vlans else (veth, "vx0")
         commands = [
-            f"ip link add vx0 type vxlan id 7 local {local} remote {remote}"
+            # Older kernels reserve no headroom for the first tag, which veth stores outside the packet.
+            *([add_vlan(veth, "below1"), add_vlan("below1", "below2")] if vlans else []),
+            f"ip addr add 10.98.0.{host}/24 dev {underlay}",
+            f"ip link add vx0 up type vxlan id 7 local 10.98.0.{host} remote 10.98.0.{peer}"
             f" srcport {source} {source + 1} dstport {target} {udpcsum}",
-            f"ip addr add {inner[namespace]}/24 dev vx0",
-            "ip link set vx0 up",
+            *([add_vlan("vx0", "inside1"), add_vlan("inside1", "inside2")] if vlans else []),
+            f"ip addr add 10.99.0.{host}/24 dev {overlay}",
         ]
         run_in_netns(vm, namespace, " && ".join(commands))
-    ends = [Endpoint(namespace, "vx0", addr, 9000) for namespace, addr in inner.items()]
+        ends.append(Endpoint(namespace, overlay, f"10.99.0.{host}", 9000))
     app_a, app_b = UdpSocket(vm, *ends), UdpSocket(vm, *reversed(ends))
     app_a.send("request")
     app_b.expect("request")

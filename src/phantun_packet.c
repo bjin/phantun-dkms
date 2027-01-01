@@ -662,9 +662,29 @@ static void pht_set_gso_type(struct sk_buff *skb, const struct pht_l4_view *view
     shinfo->gso_segs = pht_datagram_count(skb, view);
 }
 
+/* Move the packet towards the end of its buffer until it has @headroom in front,
+ * if the free space there is large enough and nothing else refers to the buffer.
+ * Sockets leave too little headroom in every datagram, and moving one costs a
+ * fraction of what skb_cow_head() needs to replace the buffer.
+ */
+static void pht_move_into_tailroom(struct sk_buff *skb, unsigned int headroom) {
+    const int shift = (int)headroom - (int)skb_headroom(skb);
+
+    /* A paged skb has no tailroom. skb_cow_head() gets by with skb_header_cloned(),
+     * but here the payload moves as well, and TCP inside a tunnel shares it with
+     * its retransmit queue.
+     */
+    if (shift <= 0 || skb_tailroom(skb) < shift || skb_cloned(skb))
+        return;
+    memmove(skb->data + shift, skb->data, skb->len);
+    __skb_put(skb, shift);
+    __skb_pull(skb, shift);
+    skb_headers_offset_update(skb, shift);
+}
+
 /* Turn an outbound UDP packet into the fake-TCP packet that carries its payload.
- * The payload stays where it is, and the new headers replace everything in front
- * of it, including IPv4 options and IPv6 extension headers. A UDP GSO skb becomes
+ * The payload stays in its buffer if possible, and the new headers replace everything
+ * in front of it, including IPv4 options and IPv6 extension headers. A UDP GSO skb becomes
  * a TCP one. The stack numbers the IPv4 IDs of its segments from zero, the ID of
  * all other fake-TCP packets.
  *
@@ -693,8 +713,10 @@ int pht_udp_to_fake_tcp(struct sk_buff *skb, const struct pht_endpoint_pair *ep,
      */
     if (hdr_len > view->payload_offset)
         headroom += hdr_len - view->payload_offset;
-    if (pskb_trim(skb, view->payload_offset + view->payload_len) ||
-        (skb_is_gso(skb) && skb_unclone(skb, GFP_ATOMIC)) || skb_cow_head(skb, headroom))
+    if (pskb_trim(skb, view->payload_offset + view->payload_len))
+        return -ENOMEM;
+    pht_move_into_tailroom(skb, headroom);
+    if ((skb_is_gso(skb) && skb_unclone(skb, GFP_ATOMIC)) || skb_cow_head(skb, headroom))
         return -ENOMEM;
     /* An encapsulated packet can leave its own checksum to the device. The device
      * will only get to know about ours, so complete that one here.

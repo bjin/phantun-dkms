@@ -1,5 +1,7 @@
 """Payload size limits, path MTU, and UDP GSO segmentation on established flows."""
 
+import random
+
 import pytest
 
 from helpers import (
@@ -160,6 +162,25 @@ def test_ipv6_established_flow_delivers_udp_gso_superframe(phantun_module, vm):
     finally:
         server.terminate()
         cleanup_netns_topology(vm)
+
+
+def test_every_outbound_payload_size_is_sent_unchanged(family_link, vm):
+    """The free space around a payload, which the longer TCP header has to fit in, varies with its size."""
+    app, peer = family_link()
+    cap = 1440 if ":" in peer.module.addr else 1460
+    peer.open(PEER_ISN)
+    # Consecutive payloads are the same noise shifted by one byte, so misplaced or
+    # stale bytes cannot pass for the right ones.
+    noise = random.Random(0).randbytes(2 * cap)
+    sent = 0
+    for first in range(1, cap + 1, 40):
+        payloads = [noise[size : 2 * size] for size in range(first, min(first + 40, cap + 1))]
+        app.send(*payloads)
+        for payload in payloads:
+            peer.expect("ack", payload, seq=peer.ack + sent)
+            sent += len(payload)
+    peer.expect_silence()
+    assert_module_stats(vm, udp_packets_dropped=0, flows_created=1, rst_sent=0)
 
 
 def test_outbound_payload_cap_does_not_depend_on_mtu(family_link, vm):
