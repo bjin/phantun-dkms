@@ -84,17 +84,17 @@ Typical target: **WireGuard** or **`wireguard-go`**.
 
 | | WireGuard, Gbps | WireGuard at 50 ms RTT, Gbps | One-way UDP, Gbps | CPU at 500 Mbps, GHz | Ping at 500 Mbps, µs |
 |---|---:|---:|---:|---:|---:|
-| *No tunnel* | 10.08 | 3.95 | 10.50 | 2.0 | 80 |
-| **`phantun-dkms`** | **7.96** | **3.68** | **7.03** | **2.2** | **85** |
-| [Mimic](https://github.com/hack3ric/mimic) (eBPF) | 5.87 | 2.97 | 7.30 | 2.6 | 84 |
-| [Phantun](https://github.com/dndx/phantun) | 0.68 | 1.49 | 1.75 | 8.4 | 278 |
-| [udp2raw](https://github.com/wangyu-/udp2raw), encryption off | 0.84 | 0.94 | 1.37 | 10.0 | 222 |
+| *No tunnel* | 10.08 | 3.95 | 10.43 | 2.0 | 80 |
+| **`phantun-dkms`** | **7.96** | **3.68** | **7.83** | **2.2** | **85** |
+| [Mimic](https://github.com/hack3ric/mimic) (eBPF) | 5.87 | 2.97 | 7.21 | 2.6 | 84 |
+| [Phantun](https://github.com/dndx/phantun) | 0.68 | 1.49 | 1.50 | 8.4 | 278 |
+| [udp2raw](https://github.com/wangyu-/udp2raw), encryption off | 0.84 | 0.94 | 1.36 | 10.0 | 222 |
 | udp2raw, default encryption | 0.64 | 0.65 | 1.09 | 12.0 | 238 |
 
-With WireGuard, `phantun-dkms` is about 12 times as fast as Phantun on a fast link and 2.5 times at 50 ms. At 500 Mbps on the fast link, it uses about a quarter of Phantun's CPU cycles. Compared with Mimic, which also runs in the kernel, it is 36% faster on the fast link and 24% at 50 ms, and uses 12% fewer cycles; Mimic is 4% faster with one-way UDP.
+With WireGuard, `phantun-dkms` is about 12 times as fast as Phantun on a fast link and 2.5 times at 50 ms. At 500 Mbps on the fast link, it uses about a quarter of Phantun's CPU cycles. Compared with Mimic, which also runs in the kernel, it is 36% faster on the fast link, 24% at 50 ms and 9% with one-way UDP. With WireGuard at 500 Mbps, it uses 12% fewer cycles.
 
 - **WireGuard**: one `iperf3` TCP stream through WireGuard and the tunnel. CPU and ping are measured on the fast link, while that stream is limited to 500 Mbps.
-- **One-way UDP**: `iperf3 -u` without WireGuard, at the highest rate with less than 0.1% packet loss.
+- **One-way UDP**: `iperf3 -u` without WireGuard, at the highest rate with less than 0.1% packet loss. Phantun's varied from 0.89 to 1.79 Gbps between runs, the others' by at most 3%.
 - **CPU**: clock cycles that both ends use together. A fully used 4 GHz core counts as 4 GHz.
 
 Each number is the median of 5 runs between two emulated hosts in one VM (Ryzen 7 PRO 8845HS, Linux 7.3.9, January 2027). Both hosts share one CPU, so compare the rows with each other rather than with your own network. [BENCHMARK.md](BENCHMARK.md) has the details and shows how to run it yourself.
