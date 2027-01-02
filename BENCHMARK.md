@@ -66,7 +66,7 @@ Emulating two machines and a network in one VM invites results that no real netw
 
 **The two hosts do not share CPUs.** Applications and tunnel daemons are confined to their host's vCPUs. Packets that arrive on a host are processed on a fixed vCPU of that host, like those of a network card with one queue. By default, veth would let the sender do the receiver's work. `iperf3` stays off that vCPU: it is only the load generator, and random losses when it had to compete for the CPU changed UDP results by 40% between runs.
 
-**WireGuard's workers stay on their host.** WireGuard transmits the packets of peer N on CPU N modulo the number of CPUs. Without precautions, every third setup would transmit on the CPU that receives on the other host, and reach only a third of the throughput. This would have looked like a slow tunnel.
+**WireGuard's workers stay on their host.** WireGuard transmits the packets of peer N on CPU N modulo the number of CPUs. Without precautions, some setups would transmit on the CPU that receives on the other host, and reach only a fraction of the throughput. This would have looked like a slow tunnel.
 
 **Packets look the same as on a real wire.** Segmentation and checksum offloads are off, so that each datagram is a packet of its own and its checksum is really computed and verified. Otherwise, veth would skip checksums, which favors phantun-dkms: it leaves them to the hardware, while Mimic always computes them. Receivers merge packets (GRO) like real network cards do.
 

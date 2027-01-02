@@ -156,8 +156,8 @@ class Lab:
         """Make both hosts' next peers transmit on the second vCPU of their own host.
 
         WireGuard numbers all peers since it was loaded, and transmits the packets
-        of peer N on CPU N % count. Left alone, every third tunnel would transmit
-        on the vCPU that receives them on the other host, at a third of the speed.
+        of peer N on CPU N % count. Left alone, some tunnels would transmit on the
+        vCPU that receives them on the other host, at a fraction of the speed.
         """
         count = len(self.vm.host_cpus)
         padding = (self.cpus[NS_A][1] - (self.wireguard_peers + 1)) % count
