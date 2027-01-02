@@ -132,7 +132,7 @@ make dkms-rpm
 
 * Arch Linux: Install AUR package [phantun-dkms](https://aur.archlinux.org/packages/phantun-dkms)
 * Debian/Ubuntu: Download and install `.deb` file from [latest release](https://github.com/bjin/phantun-dkms/releases/latest)
-* Fedora/RHEL/Rocky: Download and install the `.rpm` file from [latest release](https://github.com/bjin/phantun-dkms/releases/latest)
+* Fedora, RHEL/Rocky 9 and newer: Download the `.rpm` file from [latest release](https://github.com/bjin/phantun-dkms/releases/latest) and install it with `dnf install ./phantun-dkms_*.rpm`. On RHEL/Rocky, enable [EPEL](https://docs.fedoraproject.org/en-US/epel/getting-started/) first, as it provides `dkms`
 * Other Distributions: Extract `.tar.gz` dkms tarball from [latest release](https://github.com/bjin/phantun-dkms/releases/latest) to `/usr/src/phantun-0.x.y`, and run `dkms add` manually
 
 ### Install on NixOS from the flake
