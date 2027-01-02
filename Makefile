@@ -137,7 +137,7 @@ $(DKMS_DEB): $(DKMS_TARBALL)
 		>"$$control_dir/prerm"; \
 	chmod 0755 "$$control_dir/postinst" "$$control_dir/prerm"; \
 	rm -f -- '$(DKMS_DEB)'; \
-	dpkg-deb --root-owner-group --build "$$rootfs_dir" '$(DKMS_DEB)' >/dev/null
+	dpkg-deb --root-owner-group -Zxz --build "$$rootfs_dir" '$(DKMS_DEB)' >/dev/null
 
 dkms-rpm: $(DKMS_RPM)
 	@printf '%s\n' '$(DKMS_RPM)'
