@@ -50,8 +50,9 @@ def physical_cores():
 def pick_cpus(count):
     """Return one hardware thread each of count equally fast cores that share a cache.
 
-    Sharing the last-level cache implies a single NUMA node. One more core has to
-    stay free for the host and for QEMU's own threads.
+    Sharing the last-level cache implies a single NUMA node. Cores that are left
+    over serve the host and QEMU's own threads. Without any, these took at most
+    0.5% of a vCPU's time; run.py reports how much it was.
     """
     cores = physical_cores()
     fastest = max(core.max_khz for core in cores)
@@ -61,9 +62,9 @@ def pick_cpus(count):
         if core.max_khz >= 0.9 * fastest:
             groups[core.cache].append(core)
     group = max(groups.values(), key=len)
-    if len(group) < count + 1:
-        sys.exit(f"The benchmark needs {count + 1} equally fast cores that share a cache, this host has {len(group)}")
-    # CPU 0 handles more of the host's own interrupts than others.
+    if len(group) < count:
+        sys.exit(f"The benchmark needs {count} equally fast cores that share a cache, this host has {len(group)}")
+    # CPU 0 handles more of the host's own interrupts than others, so it goes last.
     group.sort(key=lambda core: (0 in core.threads, core.threads))
     return group[:count]
 

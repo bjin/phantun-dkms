@@ -19,13 +19,13 @@ nix develop ./benchmark -c python3 benchmark/run.py
 nix develop ./benchmark -c python3 benchmark/hotpath.py
 ```
 
-The host needs KVM, 7 equally fast cores that share a cache, and 4.5G of free memory. The start of each run warns about anything that would distort results, such as other load or a power-saving CPU policy. Leave the host alone during a run.
+The host needs KVM, 8 equally fast cores that share a cache, and 4.5G of free memory. The start of each run warns about anything that would distort results, such as other load or a power-saving CPU policy. Leave the host alone during a run.
 
 `run.py` prints a report and writes it to `benchmark/results/<time>/report.md`, next to the raw measurements in `records.jsonl`. Git ignores that directory. `--resume DIR` continues an interrupted run, `--only mimic` leaves out the other tunnels, and `benchmark/report.py DIR` renders the report again.
 
 ## What is measured
 
-Each tunnel is measured in the way it would be deployed, with the options from its documentation. udp2raw runs twice: with its default encryption, and without any, like the other tunnels.
+Each tunnel runs with the options from its documentation, and with [larger buffers](#larger-buffers) than Linux's default. udp2raw runs twice: with its default encryption, and without any, like the other tunnels.
 
 1. **TCP over WireGuard, clean link.** One `iperf3` TCP stream inside a WireGuard tunnel, whose UDP goes through the fake-TCP tunnel. This is what these tunnels are mostly used for. The table also shows the CPU cost of the same stream when it is limited to 500 Mbps. The report names tunnels that deliver less than that target, because their cost is understated.
 2. **TCP over WireGuard, 50 ms round trip.** The same over a long-distance link. Bursts, reordering and queue overflows hurt more there, because TCP takes many round trips to recover.
@@ -41,7 +41,7 @@ Random packet loss is not a category. It only makes TCP's congestion control the
 ```
       host A                     wire                     host B
  iperf3, WireGuard,                                  iperf3, WireGuard,
- tunnel (vCPU 0 2 4)                                 tunnel (vCPU 1 3 5)
+ tunnel (vCPU 0 2 4 6)                               tunnel (vCPU 1 3 5 7)
         |                                                   |
    veth-pht-a ------ wire-a [bridge, netem] wire-b ------ veth-pht-b
 ```
@@ -62,7 +62,7 @@ Random packet loss is not a category. It only makes TCP's congestion control the
 
 Emulating two machines and a network in one VM invites results that no real network would show. These are the measures against that. Where a number is given, it was measured while developing the benchmark.
 
-**The emulated hardware is not the bottleneck.** Every vCPU is pinned to its own physical core, all on one NUMA node and with a common last-level cache, and one core stays free for the host. There is no network card or DMA involved. The emulated link carries about 19 Gbps, twice as much as WireGuard alone, and 9 Gbps at 50 ms. Socket buffers, the kernel's limit for TCP memory and netem's queue are large enough for that; with the defaults, transfers stall or stop at 480 Mbps.
+**The emulated hardware is not the bottleneck.** Every vCPU is pinned to its own physical core, all on one NUMA node and with a common last-level cache. If the machine has only 8 cores, none stays free for its other work. The report shows how much time that took from the benchmark, at most 0.5% of a vCPU in tests. There is no network card or DMA involved. The emulated link carries about 19 Gbps, twice as much as WireGuard alone, and 9 Gbps at 50 ms. Socket buffers, the kernel's limit for TCP memory and netem's queue are large enough for that; with the defaults, transfers stall or stop at 480 Mbps.
 
 **The two hosts do not share CPUs.** Applications and tunnel daemons are confined to their host's vCPUs. Packets that arrive on a host are processed on a fixed vCPU of that host, like those of a network card with one queue. By default, veth would let the sender do the receiver's work. `iperf3` stays off that vCPU: it is only the load generator, and random losses when it had to compete for the CPU changed UDP results by 40% between runs.
 
@@ -76,9 +76,38 @@ Emulating two machines and a network in one VM invites results that no real netw
 
 **Idle CPUs behave as on bare metal.** The guest can halt its cores without a VM exit, so that waking a CPU costs about as much as on a real machine.
 
+## Larger buffers
+
+With Linux's default settings, the benchmark would measure the size of two buffers instead of Phantun's speed. WireGuard sends packets in bursts, and a program that reads them one by one needs room for what it has not read yet. These settings make room:
+
+| Setting | Linux default | Benchmark | Applies to |
+|---|---:|---:|---|
+| Receive buffer of sockets, `net.core.rmem_default` | 208 KB | 4 MB | all tunnels, but only Phantun depends on it |
+| Queue of the TUN device, `txqueuelen` | 500 packets | 10,000 packets | Phantun, the only one with a TUN device |
+
+udp2raw chooses its own buffer of 1 MB; its maximum of 10 MB made it no faster. It also runs with `--dev`, which its documentation recommends for performance.
+
+Medians of 2 runs with the defaults and 3 with larger buffers, in Gbps:
+
+| Phantun | Linux defaults | Larger buffers |
+|---|---:|---:|
+| WireGuard | 0.70 | 1.46 |
+| WireGuard at 50 ms | 1.48 | 1.58 |
+| One-way UDP | 1.82 | 3.80 |
+
+The clean link suffers most from the small receive buffer. Packets that do not fit are lost, and Phantun's threads change the order of others. Linux's TCP can then lose track of a missing packet, and waits about 200 ms for a timeout before it sends it again. With the defaults, that happened two to three times per second. The kernel tunnels do not depend on this buffer: phantun-dkms and Mimic reached the same speed with both sizes.
+
+To use the same settings on a real host, set the first before starting Phantun, and the second after that:
+
+```bash
+sysctl -w net.core.rmem_default=4194304
+ip link set tun0 txqueuelen 10000    # Phantun's TUN device
+```
+
 ## Limits
 
-- Compare the tunnels with each other, not with results from other machines. Both hosts, the wire and WireGuard's encryption for both sides share six cores.
+- Compare the tunnels with each other, not with results from other machines. Both hosts, the wire and WireGuard's encryption for both sides share eight cores.
+- Each host has 4 CPUs, and their number matters. With 3, phantun-dkms, Phantun and udp2raw were 4 to 8% slower with WireGuard on the clean link, and Phantun's one-way UDP reached 2.7 instead of 3.7 Gbps. Mimic was as fast as with 4. WireGuard without a tunnel was even 9% faster, for an unknown reason. The receiving CPU, which takes packets from the wire, used about 4.4 GHz in both cases.
 - All tunnels are measured with one flow, or two for UDP. The number of cores used per flow differs between tunnels, but scaling to many flows is not covered.
 - Results are only valid without overload. The queue that stands in for the network card's receive ring is also used for UDP that phantun-dkms has decoded. If more arrives than the receiver can handle, it therefore drops packets that it has already processed. A real card would drop them earlier.
 - Without a tunnel, with phantun-dkms and with Mimic, the sender limits the UDP rate: `iperf3` cannot send fast enough to cause losses.

@@ -19,14 +19,24 @@ import pytest
 
 import report
 from helpers import NS_ADDR_B, WG_PEER_B, assert_module_stats
-from lab import UDP_PAYLOAD, WIREGUARD_MTU, Lab, booted_vm
-from tunnels import NO_TUNNEL, TUNNELS, UDP_STREAMS, start_control_relay
+from lab import DEFAULT_SOCKET_BUFFER, UDP_PAYLOAD, VCPUS, WIREGUARD_MTU, Lab, booted_vm
+from tunnels import NO_TUNNEL, TUN_QUEUE_LEN, TUNNELS, UDP_STREAMS, start_control_relay
 from vm import PhantunModule, build_dkms_tarball
 
 MAX_UDP_LOSS_PERCENT = 0.1
 RTT_MS = 50
 # Reference without WireGuard, only measured for the categories with TCP.
 DIRECT = "direct"
+# Results are only comparable if they agree in these.
+CONDITIONS = {
+    "vcpus": VCPUS,
+    "wireguard_mtu": WIREGUARD_MTU,
+    "udp_payload": UDP_PAYLOAD,
+    "udp_streams": UDP_STREAMS,
+    "rtt_ms": RTT_MS,
+    "default_socket_buffer": DEFAULT_SOCKET_BUFFER,
+    "tun_queue_len": TUN_QUEUE_LEN,
+}
 
 
 @dataclass(frozen=True)
@@ -182,10 +192,7 @@ def describe(kernel, facts, warnings, settings):
         "warnings": warnings,
         "versions": {"phantun-dkms": module_revision(), **json.loads(os.environ["BENCHMARK_VERSIONS"])},
         "settings": asdict(settings),
-        "wireguard_mtu": WIREGUARD_MTU,
-        "udp_payload": UDP_PAYLOAD,
-        "udp_streams": UDP_STREAMS,
-        "rtt_ms": RTT_MS,
+        **CONDITIONS,
     }
 
 
@@ -209,7 +216,11 @@ def main():
     records_path = results_dir / "records.jsonl"
     records = []
     if args.resume:
-        settings = Settings(**json.loads(environment_path.read_text())["settings"])
+        environment = json.loads(environment_path.read_text())
+        changed = [name for name, value in CONDITIONS.items() if environment.get(name) != value]
+        if changed:
+            sys.exit(f"Cannot resume {args.resume}, it was measured with a different {', '.join(changed)}")
+        settings = Settings(**environment["settings"])
         records = report.read_records(records_path)
     done = {(record["round"], record["scenario"]) for record in records}
 

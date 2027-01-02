@@ -115,6 +115,12 @@ def render(records, environment):
     stolen = max(max(record["raw"]["cpu"]["stolen"]) for record in records if "cpu" in record["raw"])
     tools = ", ".join(f"{name} {version}" for name, version in versions.items())
     warnings = "".join(f"- Warning: {warning}\n" for warning in environment["warnings"])
+    buffers = ""
+    if "default_socket_buffer" in environment:  # missing in older results
+        buffers = (
+            f"- Default socket buffer {environment['default_socket_buffer'] >> 20} MB for all tunnels,"
+            f" TUN queue of {environment['tun_queue_len']} packets for Phantun\n"
+        )
     runs = "a single run"
     if rounds > 1:
         runs = f"the median of {rounds} runs, throughput with the lowest and highest in parentheses"
@@ -161,7 +167,7 @@ and next to a TCP stream with a target of {fixed_mbps} Mbps. Lower is better.
 - {tools}
 - WireGuard MTU {environment["wireguard_mtu"]} everywhere, the largest that fits udp2raw's encryption. TCP uses BBR.
 - Wire: MTU 1500, no segmentation or checksum offload
-- Other work on the host took at most {stolen:.1%} of a vCPU's time during any transfer.
+{buffers}- Other work on the host took at most {stolen:.1%} of a vCPU's time during any transfer.
 {warnings}"""
 
 

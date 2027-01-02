@@ -45,7 +45,7 @@ sys.path.insert(0, str(GUEST_DIR))
 
 from measure import ping_command, round_trips_us
 
-VCPUS = 6
+VCPUS = 8
 # Idle vCPUs stop their core without leaving the guest, as on bare metal. They own
 # those cores anyway, and tunnels wake idle CPUs all the time.
 VNG_ARGS = ("--qemu-opts=-overcommit cpu-pm=on",)
@@ -63,6 +63,9 @@ WIRE_B = "wire-b"
 NAMESPACES = (NS_A, NS_B, NS_WIRE)
 # Fits the bandwidth-delay product of 10 Gbps at 50 ms several times.
 MAX_SOCKET_BUFFER = 256 << 20
+# For programs that do not choose the size of their receive buffer, like Phantun.
+# Linux's default of 208 KB overflows with the bursts that WireGuard sends.
+DEFAULT_SOCKET_BUFFER = 4 << 20
 # In pages. The kernel derives a limit from the guest's memory that is lower than
 # what both ends of one such connection buffer, and transfers stall when they reach it.
 TCP_MEM = "524288 786432 1048576"
@@ -99,6 +102,7 @@ class Lab:
         self.daemons = []
         vm.run(
             f"sysctl -qw net.core.rmem_max={MAX_SOCKET_BUFFER} net.core.wmem_max={MAX_SOCKET_BUFFER}"
+            f" net.core.rmem_default={DEFAULT_SOCKET_BUFFER}"
             f" net.ipv4.tcp_rmem='4096 131072 {MAX_SOCKET_BUFFER}' net.ipv4.tcp_wmem='4096 65536 {MAX_SOCKET_BUFFER}'"
             f" net.ipv4.tcp_mem='{TCP_MEM}'"
             # Stands in for the receive ring of a network card. UDP that a tunnel

@@ -2,7 +2,8 @@
 
 Every tunnel carries UDP from CLIENT_PORTS in NS_A to PORT_B in NS_B. WireGuard
 uses the first of them, and `iperf3 -u` one per stream. All tunnels run with the
-options their documentation suggests, unless noted otherwise here.
+options their documentation suggests, and with enough buffer space for bursts.
+BENCHMARK.md explains the settings that differ from the defaults.
 """
 
 from collections.abc import Callable
@@ -19,6 +20,8 @@ CLIENT_PORTS = range(PORT_A, PORT_A + UDP_STREAMS)
 # Fake-TCP port of the tunnels that run their own server.
 TUNNEL_PORT = 4567
 PHANTUN_TUN = "tun-phantun"
+# In packets. The default of 500 overflows at high rates.
+TUN_QUEUE_LEN = 10_000
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,8 @@ def start_phantun(lab):
     remote = f"{NS_ADDR_B}:{TUNNEL_PORT}"
     client = ["phantun_client", "-4", "--tun", PHANTUN_TUN, "-l", f"{LOCALHOST}:{PORT_B}", "-r", remote]
     lab.daemon(NS_A, "phantun-client", client, ready)
+    for ns in (NS_A, NS_B):
+        run_in_netns(lab.vm, ns, f"ip link set {PHANTUN_TUN} txqueuelen {TUN_QUEUE_LEN}")
 
 
 def start_udp2raw(lab, *options):
@@ -83,9 +88,11 @@ def start_udp2raw(lab, *options):
         nft_chain(lab, ns, f"type filter hook input priority filter; tcp {port} {TUNNEL_PORT} drop;")
     # Receivers merge fake-TCP segments (GRO), which udp2raw only undoes with --fix-gro.
     common = ["--raw-mode", "faketcp", "--fix-gro", "--disable-color", *options]
-    server = ["udp2raw", "-s", "-l", f"{NS_ADDR_B}:{TUNNEL_PORT}", "-r", f"{LOCALHOST}:{PORT_B}", *common]
+    server = ["udp2raw", "-s", "-l", f"{NS_ADDR_B}:{TUNNEL_PORT}", "-r", f"{LOCALHOST}:{PORT_B}"]
+    server += ["--dev", VETH_B, *common]
     lab.daemon(NS_B, "udp2raw-server", server, "now listening at")
-    client = ["udp2raw", "-c", "-l", f"{LOCALHOST}:{PORT_B}", "-r", f"{NS_ADDR_B}:{TUNNEL_PORT}", *common]
+    client = ["udp2raw", "-c", "-l", f"{LOCALHOST}:{PORT_B}", "-r", f"{NS_ADDR_B}:{TUNNEL_PORT}"]
+    client += ["--dev", VETH_A, *common]
     lab.daemon(NS_A, "udp2raw-client", client, "to client_ready")
 
 
